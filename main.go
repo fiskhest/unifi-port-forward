@@ -198,6 +198,22 @@ func runController(cmd *cobra.Command, args []string) error {
 		logger.Info("PortForwardRule CRD not found, PortForwardRule controller disabled (annotation-based mode only)")
 	}
 
+	if helpers.IsNATPolicyRuleCRDAvailable(context.Background(), ctrl.GetConfigOrDie(), mgr.GetScheme()) {
+		logger.Info("NATPolicyRule CRD controller enabled")
+		natReconciler := &controller.NATPolicyRuleReconciler{
+			Client:   mgr.GetClient(),
+			Scheme:   mgr.GetScheme(),
+			Router:   router,
+			Config:   &cfg,
+			Recorder: mgr.GetEventRecorderFor("natpolicyrule-controller"),
+		}
+		if err := natReconciler.SetupWithManager(mgr); err != nil {
+			return fmt.Errorf("failed to setup NATPolicyRule controller: %w", err)
+		}
+	} else {
+		logger.Info("NATPolicyRule CRD not found, NATPolicyRule controller disabled")
+	}
+
 	gatewayReconciler := &controller.GatewayReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),

@@ -20,5 +20,5 @@ var (
 
 // Register PortForwardRule and PortForwardRuleList types with the SchemeBuilder
 func init() {
-	SchemeBuilder.Register(&PortForwardRule{}, &PortForwardRuleList{})
+	SchemeBuilder.Register(&PortForwardRule{}, &PortForwardRuleList{}, &NATPolicyRule{}, &NATPolicyRuleList{})
 }

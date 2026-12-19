@@ -1,0 +1,122 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.0
+  name: natpolicyrules.unifi-port-forward.fiskhe.st
+spec:
+  group: unifi-port-forward.fiskhe.st
+  names:
+    kind: NATPolicyRule
+    listKind: NATPolicyRuleList
+    plural: natpolicyrules
+    singular: natpolicyrule
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.wanPort
+      name: WAN Port
+      type: integer
+    - jsonPath: .spec.protocol
+      name: Protocol
+      type: string
+    - jsonPath: .spec.wanInterface
+      name: Interface
+      type: string
+    - jsonPath: .status.resolvedDestinationIP
+      name: Destination
+      type: string
+    - jsonPath: .spec.enabled
+      name: Enabled
+      type: boolean
+    - jsonPath: .status.ruleIndex
+      name: Index
+      type: integer
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: NATPolicyRule is the Schema for DNAT policy rules.
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: NATPolicyRuleSpec defines the desired state of a UniFi DNAT policy.
+            properties:
+              description:
+                description: Description is a human-readable label. The controller appends its ownership marker.
+                maxLength: 128
+                type: string
+              destinationIP:
+                description: DestinationIP is the IPv4 destination address.
+                format: ipv4
+                type: string
+              destinationPort:
+                description: DestinationPort is the internal port the DNAT policy translates to.
+                maximum: 65535
+                minimum: 1
+                type: integer
+              enabled:
+                default: true
+                description: Enabled controls whether the policy is active.
+                type: boolean
+              logging:
+                default: false
+                description: Logging enables logging of traffic matched by the policy.
+                type: boolean
+              protocol:
+                description: Protocol is tcp, udp or both.
+                enum:
+                - tcp
+                - udp
+                - both
+                type: string
+              ruleIndex:
+                description: RuleIndex optionally pins the policy's position in the NAT rule set.
+                minimum: 0
+                type: integer
+              serviceRef:
+                description: ServiceRef resolves both destination address and port.
+                properties:
+                  name:
+                    type: string
+                  namespace:
+                    type: string
+                  port:
+                    type: string
+                required:
+                - name
+                - port
+                type: object
+              wanInterface:
+                description: WANInterface is the exact name of a UniFi WAN network.
+                minLength: 1
+                type: string
+              wanPort:
+                description: WANPort is the single external port matched by this policy.
+                maximum: 65535
+                minimum: 1
+                type: integer
+            required:
+            - wanInterface
+            - wanPort
+            type: object
+          status:
+            description: NATPolicyRuleStatus defines the observed state of a NATPolicyRule.
+            type: object
+            x-kubernetes-preserve-unknown-fields: true
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

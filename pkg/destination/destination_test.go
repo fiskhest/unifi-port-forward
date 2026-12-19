@@ -225,6 +225,9 @@ func TestForServiceNodePortListFailureMentionsRemedies(t *testing.T) {
 			t.Errorf("error %q should mention %q", err, want)
 		}
 	}
+	if !IsClientError(err) {
+		t.Errorf("node list failure should be a ClientError, got %T: %v", err, err)
+	}
 }
 
 func TestForServiceNodePortWithoutClient(t *testing.T) {
@@ -235,6 +238,21 @@ func TestForServiceNodePortWithoutClient(t *testing.T) {
 	}
 	if IsUnsupportedType(err) {
 		t.Error("a missing client is a transient problem, not an unsupported type")
+	}
+	if !IsClientError(err) {
+		t.Errorf("missing client should be a ClientError, got %T: %v", err, err)
+	}
+}
+
+func TestForServiceNodePortNoEligibleNodesIsNotClientError(t *testing.T) {
+	c := newFakeClient(node("node-a", "192.168.2.21", false, nil))
+	resolver := &Resolver{Client: c}
+	_, err := resolver.ForService(context.Background(), service("web", corev1.ServiceTypeNodePort))
+	if err == nil {
+		t.Fatal("expected an error when no node is eligible")
+	}
+	if IsClientError(err) {
+		t.Errorf("no eligible node is a definitive target failure, not a client error: %v", err)
 	}
 }
 

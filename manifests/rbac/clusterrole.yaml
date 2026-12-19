@@ -32,6 +32,7 @@ rules:
       - unifi-port-forward.fiskhe.st
     resources:
       - portforwardrules
+      - natpolicyrules
     verbs:
       - get
       - list
@@ -40,6 +41,7 @@ rules:
       - unifi-port-forward.fiskhe.st
     resources:
       - portforwardrules/status
+      - natpolicyrules/status
     verbs:
       - get
       - update

@@ -38,6 +38,8 @@ type PortForwardRuleReconciler struct {
 
 // Reconcile implements the reconciliation logic for PortForwardRule resources
 func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	unlock := lockRouterMutations()
+	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("portforwardrule", req.NamespacedName)
 
 	// Check if reconciliation is already in progress for this resource

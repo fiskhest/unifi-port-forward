@@ -1,0 +1,12 @@
+apiVersion: unifi-port-forward.fiskhe.st/v1alpha1
+kind: NATPolicyRule
+metadata:
+  name: web
+  namespace: demo
+spec:
+  wanInterface: WAN
+  wanPort: 8080
+  protocol: tcp
+  destinationIP: 192.168.2.10
+  destinationPort: 8080
+  description: Demo web

@@ -70,6 +70,22 @@ func (e *ErrUnsupportedType) Error() string {
 	}
 }
 
+// ClientError reports a temporary cluster-client failure while resolving a
+// Service target. Callers must not treat it as a definitive absence of a
+// target.
+type ClientError struct {
+	Err error
+}
+
+func (e *ClientError) Error() string { return e.Err.Error() }
+func (e *ClientError) Unwrap() error { return e.Err }
+
+// IsClientError reports whether err is a temporary client failure.
+func IsClientError(err error) bool {
+	var clientErr *ClientError
+	return errors.As(err, &clientErr)
+}
+
 // ForService resolves the address to forward to for a Service.
 func (r *Resolver) ForService(ctx context.Context, service *corev1.Service) (Destination, error) {
 	// An explicit annotation wins for every type - it is the escape hatch for
@@ -111,17 +127,17 @@ func (r *Resolver) ForService(ctx context.Context, service *corev1.Service) (Des
 // going away heals on the next pass instead of leaving a rule pointing at it.
 func (r *Resolver) nodeAddress(ctx context.Context, service *corev1.Service) (Destination, error) {
 	if r.Client == nil {
-		return Destination{}, fmt.Errorf(
+		return Destination{}, &ClientError{Err: fmt.Errorf(
 			"cannot resolve a node address for NodePort service %s/%s: no cluster client. Set the %s annotation",
-			service.Namespace, service.Name, IPAnnotation)
+			service.Namespace, service.Name, IPAnnotation)}
 	}
 
 	var nodes corev1.NodeList
 	if err := r.Client.List(ctx, &nodes); err != nil {
-		return Destination{}, fmt.Errorf(
+		return Destination{}, &ClientError{Err: fmt.Errorf(
 			"failed to list nodes for NodePort service %s/%s (the controller needs get/list/watch on nodes, "+
 				"or set the %s annotation): %w",
-			service.Namespace, service.Name, IPAnnotation, err)
+			service.Namespace, service.Name, IPAnnotation, err)}
 	}
 
 	eligible := make([]corev1.Node, 0, len(nodes.Items))

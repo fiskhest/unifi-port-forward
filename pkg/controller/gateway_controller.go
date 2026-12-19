@@ -39,6 +39,8 @@ type GatewayReconciler struct {
 }
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	unlock := lockRouterMutations()
+	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("gateway", req.NamespacedName)
 
 	resourceKey := fmt.Sprintf("%s/%s", req.Namespace, req.Name)

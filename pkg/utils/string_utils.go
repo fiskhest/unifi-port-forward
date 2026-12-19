@@ -93,8 +93,16 @@ func createUncachedClient(restConfig *rest.Config, scheme *ctrlruntime.Scheme) (
 
 // IsPortForwardRuleCRDAvailable checks if a PortForwardRule CRD is available for the given service
 func IsPortForwardRuleCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *ctrlruntime.Scheme) bool {
-	logger := ctrllog.FromContext(ctx).WithValues("function", "IsPortForwardRuleCRDAvailable")
-	crdName := "portforwardrules.unifi-port-forward.fiskhe.st"
+	return isCRDAvailable(ctx, restConfig, scheme, "portforwardrules.unifi-port-forward.fiskhe.st")
+}
+
+// IsNATPolicyRuleCRDAvailable checks if the NATPolicyRule CRD is established.
+func IsNATPolicyRuleCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *ctrlruntime.Scheme) bool {
+	return isCRDAvailable(ctx, restConfig, scheme, "natpolicyrules.unifi-port-forward.fiskhe.st")
+}
+
+func isCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *ctrlruntime.Scheme, crdName string) bool {
+	logger := ctrllog.FromContext(ctx).WithValues("function", "isCRDAvailable")
 
 	logger.V(1).Info("Checking CRD availability", "crd_name", crdName)
 

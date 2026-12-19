@@ -20,6 +20,7 @@ The controller does not delete other rules (as long as they don't use conflictin
 - Periodic reconciliation for state drift detection
 - Publishes kubernetes events for improved observability
 - Can create port forwards using CRDs for services that are managed outside of kubernetes
+- Optional `NATPolicyRule` CRD for UniFi Policy Engine DNAT rules that preserve the real client source address
 - Configurable with environment variables
 - Detailed error handling and logging on the controller pod
 - Graceful service deletion with finalizer-based cleanup
@@ -129,6 +130,36 @@ externalPort: "27015-27020"  # range
 externalPort: "80,443"       # list
 ```
 UniFi accepts at most 15 comma-separated elements per rule. See [examples/crds/portforwardrule-range.yaml](examples/crds/portforwardrule-range.yaml).
+
+### DNAT policy rules
+
+Standard port forwarding masquerades traffic to an address reached over BGP, so
+the destination only sees the router's address. The optional `NATPolicyRule` CRD
+manages a UniFi Policy Engine Destination NAT rule instead, preserving the real
+client source address:
+
+```bash
+kubectl apply -f manifests/crd/unifi-port-forward.fiskhe.st_natpolicyrules.yaml
+kubectl apply -f examples/crds/natpolicyrule-serviceref.yaml
+```
+
+A DNAT rule matches one WAN interface, one WAN port, and one protocol (`tcp`,
+`udp`, or `both`). The target is either a `serviceRef` (LoadBalancer or NodePort,
+resolved like `PortForwardRule`) or an explicit IPv4 address and single port.
+`wanInterface` is the exact name of a UniFi WAN network; the controller resolves
+and binds its network ID. While that bound WAN network still exists, changing
+`wanInterface` does not move the rule; delete and recreate the `NATPolicyRule`
+to rebind it. A rule may be disabled without deleting its router policy. See
+[examples/crds/natpolicyrule-explicit.yaml](examples/crds/natpolicyrule-explicit.yaml).
+
+Unlike standard port forwards, the NAT controller never adopts an existing
+manual policy by matching its address and port. It refuses to create or change
+a rule that overlaps any existing NAT policy or standard port forward, manual or
+managed. To migrate a manual DNAT policy, delete it in UniFi first, then create
+the `NATPolicyRule`. A policy is identified in UniFi by a stable
+`[upf:<namespace>/<name>]` marker appended to its description; do not edit that
+marker. Deletion is finalizer-protected and relies on UniFi to remove the
+companion allow firewall policy.
 
 ## Automated Deployment
 
