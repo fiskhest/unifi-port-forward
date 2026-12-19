@@ -6,21 +6,24 @@ import (
 	"sync"
 
 	"unifi-port-forward/pkg/routers"
+
+	"github.com/filipowm/go-unifi/unifi"
 )
 
 // MockNATRouter adds NAT policy operations to the ordinary mock router.
 type MockNATRouter struct {
 	*MockRouter
 
-	mu              sync.Mutex
-	NATPolicies     []*routers.NATPolicy
-	WANNetworks     []routers.WANNetwork
-	nextNATID       int
-	nextIndex       int32
-	omitCreateID    bool
-	failCreate      bool
-	failCreateAfter bool
-	failDelete      bool
+	mu                 sync.Mutex
+	NATPolicies        []*routers.NATPolicy
+	WANNetworks        []routers.WANNetwork
+	nextNATID          int
+	nextIndex          int32
+	omitCreateID       bool
+	failCreate         bool
+	failCreateAfter    bool
+	requireCreateIndex bool
+	failDelete         bool
 }
 
 func NewMockNATRouter() *MockNATRouter {
@@ -46,6 +49,13 @@ func (m *MockNATRouter) CreateNATRule(ctx context.Context, policy *routers.NATPo
 	defer m.mu.Unlock()
 	if m.failCreate {
 		return nil, fmt.Errorf("simulated create failure")
+	}
+	if m.requireCreateIndex && policy.RuleIndex == nil {
+		return nil, &unifi.ServerError{
+			StatusCode: 400,
+			Message:    "Invalid parameters: duplicate rule_index",
+			ErrorCode:  "api.err.NatRuleInvalidParameters",
+		}
 	}
 	created := cloneNATPolicy(policy)
 	created.ID = fmt.Sprintf("nat-%d", m.nextNATID)
@@ -188,6 +198,12 @@ func (m *MockNATRouter) SetCreateFailure(fail bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.failCreate = fail
+}
+
+func (m *MockNATRouter) SetRequireCreateIndex(require bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requireCreateIndex = require
 }
 
 func (m *MockNATRouter) MutateNATPolicy(id string, mutate func(*routers.NATPolicy)) {

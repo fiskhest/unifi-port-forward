@@ -980,6 +980,42 @@ func TestNATPolicyRuleRulesForService(t *testing.T) {
 	}
 }
 
+func TestNATPolicyRuleFallsBackWhenAutoIndexRejected(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	env.router.AddManualNATPolicy(&routers.NATPolicy{
+		ID: "manual-indexed", Type: "DNAT", Enabled: true, Description: "manual indexed",
+		Protocol: "udp", InInterface: "wan-network-id", IPAddress: "192.168.2.13", Port: "9999",
+		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "9999"},
+		RuleIndex:         int32Ptr(5),
+	})
+	env.router.SetRequireCreateIndex(true)
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.RuleIndex == nil || *got.Status.RuleIndex != 6 {
+		t.Fatalf("fallback index was not applied: %+v", got.Status)
+	}
+	policies, _ := env.router.ListNATRules(context.Background())
+	for _, policy := range policies {
+		if policy.ID == got.Status.RouterRuleID && (policy.RuleIndex == nil || *policy.RuleIndex != 6) {
+			t.Fatalf("router policy has wrong fallback index: %+v", policy)
+		}
+	}
+
+	env.router.SetRequireCreateIndex(false)
+	env.router.SetNATPolicyIndex(got.Status.RouterRuleID, 77)
+	got, err = env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.RuleIndex == nil || *got.Status.RuleIndex != 77 {
+		t.Fatalf("fallback-assigned index should remain unmanaged: %+v", got.Status)
+	}
+}
+
 func TestNATPolicyRuleRemovingExplicitIndexLeavesIndex(t *testing.T) {
 	rule := newNATRule()
 	rule.Spec.RuleIndex = int32Ptr(33)

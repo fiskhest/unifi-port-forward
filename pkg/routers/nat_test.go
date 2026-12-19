@@ -66,6 +66,41 @@ func TestNATPayloadPreservesUnownedFields(t *testing.T) {
 	if _, ok := merged["rule_index"]; ok {
 		t.Fatalf("unmanaged index must not be sent: %+v", merged)
 	}
+	if merged["exclude"] != true || merged["setting_preference"] != "manual" {
+		t.Fatalf("update defaults/unowned fields wrong: %+v", merged)
+	}
+	if merged["source_filter"].(map[string]any)["filter_type"] != "NONE" {
+		t.Fatalf("existing source_filter was replaced: %+v", merged["source_filter"])
+	}
+}
+
+func TestNATCreatePayloadIncludesUIDefaultFields(t *testing.T) {
+	payload := map[string]any{}
+	applyNATDesired(payload, &NATPolicy{
+		Type: "DNAT", Enabled: true, Description: "x", Protocol: "tcp",
+		InInterface: "wan-id", IPAddress: "192.168.2.2", Port: "8080",
+		DestinationFilter: NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "8080"},
+	})
+	for key, want := range map[string]any{
+		"exclude":                  false,
+		"pppoe_use_base_interface": false,
+		"is_predefined":            false,
+		"setting_preference":       "manual",
+	} {
+		if got, ok := payload[key]; !ok || got != want {
+			t.Fatalf("%s = %#v (present=%v), want %#v", key, got, ok, want)
+		}
+	}
+	source, ok := payload["source_filter"].(map[string]any)
+	if !ok || source["filter_type"] != "NONE" || source["firewall_group_ids"] == nil ||
+		source["invert_address"] != false || source["invert_port"] != false {
+		t.Fatalf("source_filter = %#v, want NONE defaults", payload["source_filter"])
+	}
+	filter, ok := payload["destination_filter"].(map[string]any)
+	if !ok || filter["filter_type"] != "ADDRESS_AND_PORT" || filter["port"] != "8080" ||
+		filter["firewall_group_ids"] == nil || filter["invert_address"] != false || filter["invert_port"] != false {
+		t.Fatalf("destination_filter = %#v, want complete ADDRESS_AND_PORT filter", payload["destination_filter"])
+	}
 }
 
 type recordingDoClient struct {
@@ -171,7 +206,9 @@ func TestNATAdapterUsesV2EndpointsAndPreservesFields(t *testing.T) {
 	if err != nil || created.ID != "new" {
 		t.Fatalf("create failed: %+v err=%v", created, err)
 	}
-	if postBody["type"] != "DNAT" || postBody["rule_index"] != float64(9) {
+	if postBody["type"] != "DNAT" || postBody["rule_index"] != float64(9) ||
+		postBody["setting_preference"] != "manual" || postBody["source_filter"] == nil ||
+		postBody["destination_filter"] == nil {
 		t.Fatalf("unexpected POST payload: %+v", postBody)
 	}
 	if err := router.DeleteNATRule(context.Background(), "new"); err != nil || !deleted {

@@ -268,7 +268,26 @@ func applyNATDesired(dst map[string]any, desired *NATPolicy) {
 	dst["logging"] = desired.Logging
 	dst["ip_version"] = "IPV4"
 
-	filter := map[string]any{}
+	// UniFi's v2 create endpoint returns an HTML 500 unless these API
+	// defaults are present. Preserve server values on updates.
+	setDefault(dst, "exclude", false)
+	setDefault(dst, "pppoe_use_base_interface", false)
+	setDefault(dst, "is_predefined", false)
+	setDefault(dst, "setting_preference", "manual")
+	if _, ok := dst["source_filter"].(map[string]any); !ok {
+		dst["source_filter"] = map[string]any{
+			"filter_type":        "NONE",
+			"firewall_group_ids": []any{},
+			"invert_address":     false,
+			"invert_port":        false,
+		}
+	}
+
+	filter := map[string]any{
+		"firewall_group_ids": []any{},
+		"invert_address":     false,
+		"invert_port":        false,
+	}
 	if existing, ok := dst["destination_filter"].(map[string]any); ok {
 		for key, value := range existing {
 			filter[key] = value
@@ -280,5 +299,11 @@ func applyNATDesired(dst map[string]any, desired *NATPolicy) {
 
 	if desired.RuleIndex != nil {
 		dst["rule_index"] = *desired.RuleIndex
+	}
+}
+
+func setDefault(dst map[string]any, key string, value any) {
+	if _, ok := dst[key]; !ok {
+		dst[key] = value
 	}
 }

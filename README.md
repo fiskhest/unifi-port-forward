@@ -146,8 +146,10 @@ kubectl apply -f examples/crds/natpolicyrule-serviceref.yaml
 A DNAT rule matches one WAN interface, one WAN port, and one protocol (`tcp`,
 `udp`, or `both`). The target is either a `serviceRef` (LoadBalancer or NodePort,
 resolved like `PortForwardRule`) or an explicit IPv4 address and single port.
-`wanInterface` is the exact name of a UniFi WAN network; the controller resolves
-and binds its network ID. While that bound WAN network still exists, changing
+With a `serviceRef`, set `externalTrafficPolicy: Local` on the target Service to
+preserve the client IP; the default `Cluster` policy makes Kubernetes SNAT the
+source address. `wanInterface` is the exact name of a UniFi WAN network; the
+controller resolves and binds its network ID. While that bound WAN network still exists, changing
 `wanInterface` does not move the rule; delete and recreate the `NATPolicyRule`
 to rebind it. A rule may be disabled without deleting its router policy. See
 [examples/crds/natpolicyrule-explicit.yaml](examples/crds/natpolicyrule-explicit.yaml).
