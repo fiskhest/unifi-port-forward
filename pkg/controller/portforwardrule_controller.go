@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -81,7 +82,7 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 	if err := r.reconcilePortForwardRule(ctx, rule); err != nil {
 		// Check for special overlap error that needs backoff
-		if err.Error() == "PortForwardOverlaps: requires backoff" {
+		if stderrors.Is(err, ErrPortForwardOverlaps) {
 			logger.Info("Port forward overlap detected, applying exponential backoff",
 				"rule", rule.Name,
 				"namespace", rule.Namespace)
@@ -221,6 +222,10 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 // by routerRule.
 func (r *PortForwardRuleReconciler) applyRouterRule(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec, routerRule routers.PortConfig) error {
 	logger := ctrllog.FromContext(ctx)
+
+	if err := checkStandardPortForwardNATConflicts(ctx, r.Router, routerRule); err != nil {
+		return err
+	}
 
 	// Property-based discovery: find rule by port+protocol (annotation controller pattern)
 	existingRule, exists, err := r.Router.CheckPort(ctx, externalPorts, routerRule.Protocol)

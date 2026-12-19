@@ -149,13 +149,18 @@ resolved like `PortForwardRule`) or an explicit IPv4 address and single port.
 With a `serviceRef`, set `externalTrafficPolicy: Local` on the target Service to
 preserve the client IP; the default `Cluster` policy makes Kubernetes SNAT the
 source address. `wanInterface` is the exact name of a UniFi WAN network; the
-controller resolves and binds its network ID. UniFi normally assigns the rule
-index when `ruleIndex` is omitted. If UniFi rejects an omitted index with
-`duplicate rule_index`, the controller retries with the next free index but
-keeps it unmanaged: it respects later manual reorders, and recreating the rule
-may assign a different index. Set `ruleIndex` explicitly if you need it pinned. While that bound WAN network still exists, changing
-`wanInterface` does not move the rule; delete and recreate the `NATPolicyRule`
-to rebind it. A rule may be disabled without deleting its router policy. See
+controller records both its network ID and the name it was bound under. A
+UniFi-side rename follows the bound ID, changing `wanInterface` to another
+existing network rebinds the rule (recreating the router policy), and an
+unknown name leaves the current policy in place and reports the error.
+
+UniFi normally assigns the rule index when `ruleIndex` is omitted. If UniFi
+rejects an omitted index with `duplicate rule_index`, the controller retries
+with the next free index but keeps it unmanaged: it respects later manual
+reorders, and recreating the rule may assign a different index. Set `ruleIndex`
+explicitly if you need it pinned. A rule may be disabled without deleting its
+router policy. Standard port-forward reconciliation also checks active DNAT
+policies and backs off on overlap. See
 [examples/crds/natpolicyrule-explicit.yaml](examples/crds/natpolicyrule-explicit.yaml).
 
 Unlike standard port forwards, the NAT controller never adopts an existing

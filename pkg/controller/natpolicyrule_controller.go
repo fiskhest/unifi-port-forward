@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -168,8 +170,8 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		var conflictErr *natConflictError
 		if errors.As(applyErr, &conflictErr) {
 			logger.Info("NAT policy blocked by router conflict", "error", applyErr.Error())
-			r.setCondition(rule, v1alpha1.NATPhaseFailed, "Conflict", applyErr.Error(), conflictErr.conflicts)
-			if r.Recorder != nil {
+			changed := r.setCondition(rule, v1alpha1.NATPhaseFailed, "Conflict", applyErr.Error(), conflictErr.conflicts)
+			if changed && r.Recorder != nil {
 				r.Recorder.Event(rule, corev1.EventTypeWarning, "Conflict", applyErr.Error())
 			}
 			_ = r.updateStatus(ctx, rule)
@@ -182,6 +184,7 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	rule.Status.ResolvedWANInterfaceID = interfaceID
+	rule.Status.BoundWANInterfaceName = rule.Spec.WANInterface
 	rule.Status.ResolvedDestinationIP = target.IP
 	rule.Status.ResolvedDestinationPort = target.Port
 	rule.Status.ResolvedProtocol = target.Protocol
@@ -303,6 +306,14 @@ func (r *NATPolicyRuleReconciler) createPolicy(ctx context.Context, rule *v1alph
 		}
 	}
 	if err != nil {
+		// The POST may have succeeded even though the response was lost or
+		// errored. Recover by marker before surfacing a temporary failure.
+		found, recoverErr := r.recoverCreatedPolicy(ctx, rule)
+		if recoverErr == nil && found != nil {
+			rule.Status.RouterRuleID = found.ID
+			rule.Status.RuleIndex = found.RuleIndex
+			return nil
+		}
 		return fmt.Errorf("creating NAT policy: %w", err)
 	}
 	if created != nil && created.ID != "" {
@@ -312,20 +323,31 @@ func (r *NATPolicyRuleReconciler) createPolicy(ctx context.Context, rule *v1alph
 	}
 
 	// Recover the ID by marker rather than risking a duplicate on retry.
-	refreshed, err := r.Router.ListNATRules(ctx)
+	found, err := r.recoverCreatedPolicy(ctx, rule)
 	if err != nil {
 		return fmt.Errorf("recovering created NAT policy ID: %w", err)
 	}
-	found, err := findOwnedPolicy(refreshed, rule)
-	if err != nil {
-		return err
-	}
-	if found == nil || found.ID == "" {
+	if found == nil {
 		return fmt.Errorf("created NAT policy could not be found by its ownership marker")
 	}
 	rule.Status.RouterRuleID = found.ID
 	rule.Status.RuleIndex = found.RuleIndex
 	return nil
+}
+
+func (r *NATPolicyRuleReconciler) recoverCreatedPolicy(ctx context.Context, rule *v1alpha1.NATPolicyRule) (*routers.NATPolicy, error) {
+	refreshed, err := r.Router.ListNATRules(ctx)
+	if err != nil {
+		return nil, err
+	}
+	found, err := findOwnedPolicy(refreshed, rule)
+	if err != nil {
+		return nil, err
+	}
+	if found == nil || found.ID == "" {
+		return nil, nil
+	}
+	return found, nil
 }
 
 func (r *NATPolicyRuleReconciler) withdrawOwnedPolicy(ctx context.Context, rule *v1alpha1.NATPolicyRule) error {
@@ -364,12 +386,23 @@ func (r *NATPolicyRuleReconciler) resolveWANInterface(ctx context.Context, rule 
 		return "", "", fmt.Errorf("listing WAN networks: %w", err)
 	}
 
-	// A previously bound ID wins even if the network's human name changed.
-	if rule.Status.ResolvedWANInterfaceID != "" {
+	desiredName := rule.Spec.WANInterface
+	boundID := rule.Status.ResolvedWANInterfaceID
+	boundName := rule.Status.BoundWANInterfaceName
+	if boundID != "" && boundName == "" {
+		// Status written before BoundWANInterfaceName existed: treat the current
+		// spec as the name the binding was made under.
+		boundName = desiredName
+	}
+
+	// A binding follows UniFi-side renames only while the spec still names the
+	// interface it was bound under. Changing spec.wanInterface is an intentional
+	// rebind request.
+	if boundID != "" && boundName == desiredName {
 		for _, network := range networks {
-			if network.ID == rule.Status.ResolvedWANInterfaceID {
-				if network.Name != rule.Spec.WANInterface {
-					return network.ID, fmt.Sprintf("bound WAN network is now named %q, not %q", network.Name, rule.Spec.WANInterface), nil
+			if network.ID == boundID {
+				if network.Name != desiredName {
+					return network.ID, fmt.Sprintf("bound WAN network is now named %q, not %q", network.Name, desiredName), nil
 				}
 				return network.ID, "", nil
 			}
@@ -378,15 +411,15 @@ func (r *NATPolicyRuleReconciler) resolveWANInterface(ctx context.Context, rule 
 
 	var matches []routers.WANNetwork
 	for _, network := range networks {
-		if network.Name == rule.Spec.WANInterface {
+		if network.Name == desiredName {
 			matches = append(matches, network)
 		}
 	}
 	if len(matches) == 0 {
-		return "", "", fmt.Errorf("WAN network %q not found", rule.Spec.WANInterface)
+		return "", "", fmt.Errorf("WAN network %q not found", desiredName)
 	}
 	if len(matches) > 1 {
-		return "", "", fmt.Errorf("WAN network name %q is ambiguous (%d matches)", rule.Spec.WANInterface, len(matches))
+		return "", "", fmt.Errorf("WAN network name %q is ambiguous (%d matches)", desiredName, len(matches))
 	}
 	return matches[0].ID, "", nil
 }
@@ -417,8 +450,8 @@ func (r *NATPolicyRuleReconciler) handleDeletion(ctx context.Context, rule *v1al
 }
 
 func (r *NATPolicyRuleReconciler) blockDeletion(ctx context.Context, rule *v1alpha1.NATPolicyRule, err error) (ctrl.Result, error) {
-	r.setCondition(rule, v1alpha1.NATPhaseFailed, "DeletionBlocked", err.Error(), nil)
-	if r.Recorder != nil {
+	changed := r.setCondition(rule, v1alpha1.NATPhaseFailed, "DeletionBlocked", err.Error(), nil)
+	if changed && r.Recorder != nil {
 		r.Recorder.Eventf(rule, corev1.EventTypeWarning, "DeletionBlocked", "DNAT policy cleanup failed: %v", err)
 	}
 	_ = r.updateStatus(ctx, rule)
@@ -426,7 +459,15 @@ func (r *NATPolicyRuleReconciler) blockDeletion(ctx context.Context, rule *v1alp
 }
 
 func isRouterNotFound(err error) bool {
-	return apierrors.IsNotFound(err) || strings.Contains(strings.ToLower(err.Error()), "not found")
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	var serverErr *unifi.ServerError
+	if errors.As(err, &serverErr) {
+		return serverErr.StatusCode == http.StatusNotFound ||
+			strings.Contains(strings.ToLower(serverErr.Message), "not found")
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
 func findOwnedPolicy(policies []*routers.NATPolicy, rule *v1alpha1.NATPolicyRule) (*routers.NATPolicy, error) {
@@ -470,7 +511,22 @@ func findOwnedPolicy(policies []*routers.NATPolicy, rule *v1alpha1.NATPolicyRule
 
 func isDuplicateRuleIndexError(err error) bool {
 	var serverErr *unifi.ServerError
-	return errors.As(err, &serverErr) && strings.Contains(strings.ToLower(serverErr.Message), "duplicate rule_index")
+	if !errors.As(err, &serverErr) {
+		return false
+	}
+	const needle = "duplicate rule_index"
+	if strings.Contains(strings.ToLower(serverErr.Message), needle) ||
+		strings.Contains(strings.ToLower(serverErr.ErrorCode), needle) {
+		return true
+	}
+	for _, detail := range serverErr.Details {
+		if strings.Contains(strings.ToLower(detail.Message), needle) ||
+			strings.Contains(strings.ToLower(detail.ValidationError.Field), needle) ||
+			strings.Contains(strings.ToLower(detail.ValidationError.Pattern), needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func nextRuleIndex(policies []*routers.NATPolicy, excludeID string) *int32 {
@@ -611,6 +667,10 @@ func detectNATConflicts(all []*routers.NATPolicy, portForwards []*unifi.PortForw
 }
 
 func policyMatchesPort(policy *routers.NATPolicy, wanted int) bool {
+	return natPolicyMatchesPortSpec(policy, ports.FromPort(wanted))
+}
+
+func natPolicyMatchesPortSpec(policy *routers.NATPolicy, wanted ports.Spec) bool {
 	filter := policy.DestinationFilter
 	if filter.FilterType == "" || strings.EqualFold(filter.FilterType, "NONE") {
 		// Without a destination-port constraint the policy may match any port.
@@ -624,10 +684,63 @@ func policyMatchesPort(policy *routers.NATPolicy, wanted int) bool {
 		// An unparseable foreign filter is treated conservatively.
 		return true
 	}
-	return spec.Contains(wanted)
+	return portSpecsOverlap(spec, wanted)
 }
 
-func (r *NATPolicyRuleReconciler) setCondition(rule *v1alpha1.NATPolicyRule, phase, reason, message string, conflicts []v1alpha1.NATConflict) {
+func portSpecsOverlap(a, b ports.Spec) bool {
+	for _, ar := range a.Ranges() {
+		for _, br := range b.Ranges() {
+			if ar.From <= br.To && br.From <= ar.To {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkStandardPortForwardNATConflicts rejects a standard port forward that
+// would overlap an active DNAT policy. The check is conservative about the WAN
+// interface because standard port forwards and NAT policies identify interfaces
+// differently. Routers without NAT support (or where the optional NAT endpoint
+// is unavailable) fall back to UniFi's own overlap validation.
+func checkStandardPortForwardNATConflicts(ctx context.Context, router routers.Router, configs ...routers.PortConfig) error {
+	var desired []routers.PortConfig
+	for _, cfg := range configs {
+		if !cfg.DstPort.IsEmpty() {
+			desired = append(desired, cfg)
+		}
+	}
+	if len(desired) == 0 {
+		return nil
+	}
+	natRouter, ok := router.(routers.NATRouter)
+	if !ok {
+		return nil
+	}
+	policies, err := natRouter.ListNATRules(ctx)
+	if err != nil {
+		ctrllog.FromContext(ctx).Error(err, "Failed to list NAT policies while checking standard port forward conflicts; continuing")
+		return nil
+	}
+	for _, cfg := range desired {
+		for _, policy := range policies {
+			if policy.Type != "" && !strings.EqualFold(policy.Type, "DNAT") {
+				continue
+			}
+			if !natpolicy.ProtocolsOverlap(policy.Protocol, cfg.Protocol) {
+				continue
+			}
+			if !natPolicyMatchesPortSpec(policy, cfg.DstPort) {
+				continue
+			}
+			return fmt.Errorf("%w: existing NAT policy %q overlaps port %s/%s",
+				ErrPortForwardOverlaps, policy.Description, cfg.DstPort, cfg.Protocol)
+		}
+	}
+	return nil
+}
+
+func (r *NATPolicyRuleReconciler) setCondition(rule *v1alpha1.NATPolicyRule, phase, reason, message string, conflicts []v1alpha1.NATConflict) bool {
 	rule.Status.Phase = phase
 	rule.Status.ObservedGeneration = rule.Generation
 	rule.Status.Conflicts = conflicts
@@ -635,7 +748,7 @@ func (r *NATPolicyRuleReconciler) setCondition(rule *v1alpha1.NATPolicyRule, pha
 	if phase == v1alpha1.NATPhaseActive {
 		conditionStatus = metav1.ConditionTrue
 	}
-	meta.SetStatusCondition(&rule.Status.Conditions, metav1.Condition{
+	changed := meta.SetStatusCondition(&rule.Status.Conditions, metav1.Condition{
 		Type:               "Ready",
 		Status:             conditionStatus,
 		Reason:             reason,
@@ -652,26 +765,24 @@ func (r *NATPolicyRuleReconciler) setCondition(rule *v1alpha1.NATPolicyRule, pha
 	} else {
 		rule.Status.ErrorInfo = nil
 	}
+	return changed
 }
 
 func (r *NATPolicyRuleReconciler) updateStatus(ctx context.Context, rule *v1alpha1.NATPolicyRule) error {
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if err := r.Status().Update(ctx, rule); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			latest := &v1alpha1.NATPolicyRule{}
-			if getErr := r.Get(ctx, client.ObjectKeyFromObject(rule), latest); getErr != nil {
-				return lastErr
-			}
-			latest.Status = rule.Status
-			rule.ResourceVersion = latest.ResourceVersion
-			*rule = *latest
+	key := client.ObjectKeyFromObject(rule)
+	status := *rule.Status.DeepCopy()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		latest := &v1alpha1.NATPolicyRule{}
+		if err := r.Get(ctx, key, latest); err != nil {
+			return err
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return lastErr
+		latest.Status = *status.DeepCopy()
+		if err := r.Status().Update(ctx, latest); err != nil {
+			return err
+		}
+		*rule = *latest
+		return nil
+	})
 }
 
 // SetupWithManager registers the controller. It is optional when the CRD is

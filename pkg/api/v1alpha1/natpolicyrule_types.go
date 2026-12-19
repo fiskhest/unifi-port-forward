@@ -35,6 +35,7 @@ type NATPolicyRuleSpec struct {
 
 	// Enabled controls whether the policy is active. It is never deleted just
 	// because it is disabled.
+	// +optional
 	// +kubebuilder:default=true
 	Enabled bool `json:"enabled"`
 
@@ -81,6 +82,12 @@ type NATPolicyRuleStatus struct {
 
 	// ResolvedWANInterfaceID is the UniFi network ID bound to this rule.
 	ResolvedWANInterfaceID string `json:"resolvedWANInterfaceID,omitempty"`
+
+	// BoundWANInterfaceName is the spec.wanInterface name that was resolved
+	// when the bound WAN network ID was recorded. This lets a UniFi-side rename
+	// follow the bound ID while an intentional spec change rebinds to the new
+	// name.
+	BoundWANInterfaceName string `json:"boundWANInterfaceName,omitempty"`
 
 	// ResolvedDestinationIP is the address traffic is translated to.
 	ResolvedDestinationIP string `json:"resolvedDestinationIP,omitempty"`

@@ -226,6 +226,12 @@ func (r *GatewayReconciler) reconcileGatewayPortForwards(ctx context.Context, ga
 			Protocol:  protocol,
 		}
 
+		if err := checkStandardPortForwardNATConflicts(ctx, r.Router, routerRule); err != nil {
+			logger.Error(err, "Failed to reconcile router rule due to NAT policy conflict",
+				"port", m.Ports, "protocol", protocol)
+			continue
+		}
+
 		existingRule, exists, checkErr := r.Router.CheckPort(ctx, m.Ports, protocol)
 		if checkErr != nil {
 			logger.Error(checkErr, "Failed to check existing router rule")

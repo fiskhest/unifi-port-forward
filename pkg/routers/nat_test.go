@@ -3,6 +3,7 @@ package routers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/filipowm/go-unifi/unifi"
@@ -105,9 +106,10 @@ func TestNATCreatePayloadIncludesUIDefaultFields(t *testing.T) {
 
 type recordingDoClient struct {
 	unifi.Client
-	do       func(ctx context.Context, method, apiPath string, reqBody, respBody any) error
-	networks []unifi.Network
-	seenSite string
+	do             func(ctx context.Context, method, apiPath string, reqBody, respBody any) error
+	networks       []unifi.Network
+	seenSite       string
+	listNetworkErr error
 }
 
 func (c *recordingDoClient) Do(ctx context.Context, method, apiPath string, reqBody, respBody any) error {
@@ -116,6 +118,9 @@ func (c *recordingDoClient) Do(ctx context.Context, method, apiPath string, reqB
 
 func (c *recordingDoClient) ListNetwork(ctx context.Context, site string) ([]unifi.Network, error) {
 	c.seenSite = site
+	if c.listNetworkErr != nil {
+		return nil, c.listNetworkErr
+	}
 	return c.networks, nil
 }
 
@@ -228,5 +233,103 @@ func TestNATAdapterUsesV2EndpointsAndPreservesFields(t *testing.T) {
 	}
 	if putBody["ip_address"] != "192.168.2.3" {
 		t.Fatalf("desired field not sent: %+v", putBody)
+	}
+}
+
+func TestDecodeNATFallbacksAndErrors(t *testing.T) {
+	if got, err := decodeNATList(nil); err != nil || got != nil {
+		t.Fatalf("empty NAT list = %v, %v; want nil, nil", got, err)
+	}
+	for _, body := range []string{`not-json`, `{"data":null}`, `{"data":"bad"}`} {
+		if _, err := decodeNATList(json.RawMessage(body)); err == nil {
+			t.Fatalf("decodeNATList(%s) should fail", body)
+		}
+	}
+	if got, err := decodeNATList(json.RawMessage(`{"data":[]}`)); err != nil || len(got) != 0 {
+		t.Fatalf("empty wrapped list = %v, %v", got, err)
+	}
+
+	if got, err := decodeNATObject(nil); err != nil || got != nil {
+		t.Fatalf("empty NAT object = %v, %v; want nil, nil", got, err)
+	}
+	if _, err := decodeNATObject(json.RawMessage(`not-json`)); err == nil {
+		t.Fatal("invalid NAT object JSON should fail")
+	}
+	for _, body := range []string{
+		`{"data":{"_id":"wrapped"}}`,
+		`{"data":[{"_id":"first"}]}`,
+		`{"_id":"plain"}`,
+	} {
+		got, err := decodeNATObject(json.RawMessage(body))
+		if err != nil || len(got) == 0 || got["_id"] == "" {
+			t.Fatalf("decodeNATObject(%s) = %v, %v", body, got, err)
+		}
+	}
+
+	policy, err := natPolicyFromRaw(map[string]any{"id": "legacy", "description": "old"})
+	if err != nil || policy.ID != "legacy" {
+		t.Fatalf("fallback id not decoded: %+v, %v", policy, err)
+	}
+	if _, err := natPolicyFromRaw(map[string]any{"rule_index": "bad"}); err == nil {
+		t.Fatal("invalid raw policy should fail to decode")
+	}
+}
+
+func TestNATAdapterErrors(t *testing.T) {
+	fail := errors.New("simulated router failure")
+	client := &recordingDoClient{
+		do: func(ctx context.Context, method, apiPath string, reqBody, respBody any) error {
+			return fail
+		},
+		listNetworkErr: fail,
+	}
+	router := &UnifiRouter{SiteID: "default", Client: client, usesAPIKey: true}
+	if _, err := router.ListNATRules(context.Background()); !errors.Is(err, fail) {
+		t.Fatalf("ListNATRules error = %v, want %v", err, fail)
+	}
+	if _, err := router.CreateNATRule(context.Background(), &NATPolicy{}); !errors.Is(err, fail) {
+		t.Fatalf("CreateNATRule error = %v, want %v", err, fail)
+	}
+	if _, err := router.UpdateNATRule(context.Background(), &NATPolicy{ID: "id"}, &NATPolicy{}); !errors.Is(err, fail) {
+		t.Fatalf("UpdateNATRule error = %v, want %v", err, fail)
+	}
+	if err := router.DeleteNATRule(context.Background(), "id"); !errors.Is(err, fail) {
+		t.Fatalf("DeleteNATRule error = %v, want %v", err, fail)
+	}
+	if _, err := router.ListWANNetworks(context.Background()); !errors.Is(err, fail) {
+		t.Fatalf("ListWANNetworks error = %v, want %v", err, fail)
+	}
+	if _, err := router.UpdateNATRule(context.Background(), nil, &NATPolicy{}); err == nil {
+		t.Fatal("UpdateNATRule without existing ID should fail")
+	}
+	if err := router.DeleteNATRule(context.Background(), ""); err == nil {
+		t.Fatal("DeleteNATRule without ID should fail")
+	}
+
+	emptyResponse := &recordingDoClient{
+		do: func(ctx context.Context, method, apiPath string, reqBody, respBody any) error {
+			return nil
+		},
+	}
+	emptyRouter := &UnifiRouter{SiteID: "default", Client: emptyResponse, usesAPIKey: true}
+	created, err := emptyRouter.CreateNATRule(context.Background(), &NATPolicy{Type: "DNAT", Enabled: true})
+	if err != nil || created == nil || created.ID != "" || created.Raw == nil {
+		t.Fatalf("empty create response = %+v, %v; want raw policy without ID", created, err)
+	}
+
+	legacyResponse := &recordingDoClient{
+		do: func(ctx context.Context, method, apiPath string, reqBody, respBody any) error {
+			raw, ok := respBody.(*json.RawMessage)
+			if !ok || raw == nil {
+				t.Fatalf("expected raw response target for %s %s", method, apiPath)
+			}
+			*raw = json.RawMessage(`{"id":"legacy","type":"DNAT","enabled":true}`)
+			return nil
+		},
+	}
+	legacyRouter := &UnifiRouter{SiteID: "default", Client: legacyResponse, usesAPIKey: true}
+	created, err = legacyRouter.CreateNATRule(context.Background(), &NATPolicy{Type: "DNAT", Enabled: true})
+	if err != nil || created.ID != "legacy" {
+		t.Fatalf("legacy create response = %+v, %v; want ID legacy", created, err)
 	}
 }

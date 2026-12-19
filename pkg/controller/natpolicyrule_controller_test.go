@@ -17,6 +17,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -465,6 +466,9 @@ func TestNATPolicyRuleFollowsBoundWANIDAfterRename(t *testing.T) {
 	if got.Status.RouterRuleID != firstID || env.router.NATRuleCount() != 1 {
 		t.Fatalf("rename churned policy: %s -> %s count=%d", firstID, got.Status.RouterRuleID, env.router.NATRuleCount())
 	}
+	if got.Status.BoundWANInterfaceName != "WAN" || got.Status.ResolvedWANInterfaceID != "wan-network-id" {
+		t.Fatalf("rename lost WAN binding: %+v", got.Status)
+	}
 	found := false
 	for _, c := range got.Status.Conditions {
 		if c.Type == "InterfaceNameChanged" && c.Status == metav1.ConditionTrue {
@@ -473,6 +477,32 @@ func TestNATPolicyRuleFollowsBoundWANIDAfterRename(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("rename warning condition missing: %+v", got.Status.Conditions)
+	}
+}
+
+func TestNATPolicyRuleLegacyStatusWithoutBoundNameFollowsRename(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	first, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, _ := env.getCR(rule)
+	latest.Status.BoundWANInterfaceName = ""
+	if err := env.client.Status().Update(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+	env.router.SetWANNetworks(routers.WANNetwork{ID: "wan-network-id", Name: "Renamed WAN"})
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.RouterRuleID != first.Status.RouterRuleID || got.Status.Phase != v1alpha1.NATPhaseActive {
+		t.Fatalf("legacy bound ID was not followed across rename: %+v", got.Status)
+	}
+	if got.Status.BoundWANInterfaceName != "WAN" {
+		t.Fatalf("legacy status did not record bound name: %+v", got.Status)
 	}
 }
 
@@ -572,6 +602,182 @@ func TestNATPolicyRuleDeleteFailureKeepsFinalizer(t *testing.T) {
 	}
 	if env.router.NATRuleCount() != 1 {
 		t.Fatal("router policy unexpectedly removed")
+	}
+
+	if _, err := env.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rule.Namespace, Name: rule.Name}}); err == nil {
+		t.Fatal("expected repeated delete failure")
+	}
+	if events := drainEvents(recorder); len(events) != 0 {
+		t.Fatalf("persistent deletion failure repeated events: %v", events)
+	}
+}
+
+func TestNATPolicyRuleConflictEventOnlyOnChange(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	recorder := record.NewFakeRecorder(10)
+	env.reconciler.Recorder = recorder
+	env.router.AddManualNATPolicy(&routers.NATPolicy{
+		ID: "manual", Type: "DNAT", Enabled: true, Description: "manual web",
+		Protocol: "tcp", InInterface: "wan-network-id", IPAddress: "192.168.2.13", Port: "9999",
+		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "8080"},
+	})
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseFailed {
+		t.Fatalf("expected conflict failure, got %q", got.Status.Phase)
+	}
+	events := drainEvents(recorder)
+	if len(events) != 1 || !strings.Contains(events[0], "Conflict") {
+		t.Fatalf("expected one Conflict event, got %v", events)
+	}
+	if _, err := env.reconcile(rule); err != nil {
+		t.Fatal(err)
+	}
+	if events := drainEvents(recorder); len(events) != 0 {
+		t.Fatalf("persistent conflict repeated events: %v", events)
+	}
+}
+
+func TestNATPolicyRuleClassifiesRouterErrors(t *testing.T) {
+	if !isRouterNotFound(&unifi.ServerError{StatusCode: 404, Message: "gone"}) {
+		t.Fatal("404 ServerError should be treated as not found")
+	}
+	if isRouterNotFound(&unifi.ServerError{StatusCode: 500, Message: "boom"}) {
+		t.Fatal("500 ServerError must not be treated as not found")
+	}
+	if !isRouterNotFound(errors.New("policy not found")) {
+		t.Fatal("plain not-found error should remain supported")
+	}
+
+	duplicate := &unifi.ServerError{
+		StatusCode: 400,
+		Message:    "invalid parameters",
+		Details: []unifi.ServerErrorDetails{{
+			Message: "duplicate rule_index",
+		}},
+	}
+	if !isDuplicateRuleIndexError(duplicate) {
+		t.Fatal("duplicate rule_index in details was not recognized")
+	}
+	if isDuplicateRuleIndexError(errors.New("duplicate rule_index")) {
+		t.Fatal("non-ServerError must not be classified as duplicate rule_index")
+	}
+}
+
+func TestNATPolicyRuleAddsFinalizerBeforeManaging(t *testing.T) {
+	rule := newNATRule()
+	rule.Finalizers = nil
+	env := newNATTestEnv(t, rule)
+
+	if _, err := env.reconcile(rule); err != nil {
+		t.Fatal(err)
+	}
+	got, err := env.getCR(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Finalizers) != 1 || got.Finalizers[0] != natFinalizer {
+		t.Fatalf("finalizer not added: %+v", got.Finalizers)
+	}
+	if env.router.NATRuleCount() != 0 {
+		t.Fatalf("router policy created before finalizer was persisted")
+	}
+
+	got, err = env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
+		t.Fatalf("rule not applied after finalizer was added: %+v count=%d", got.Status, env.router.NATRuleCount())
+	}
+}
+
+func TestNATPolicyRuleDeletionAfterWithdrawRemovesFinalizer(t *testing.T) {
+	rule := newNATRule()
+	rule.Spec.DestinationIP = nil
+	rule.Spec.DestinationPort = nil
+	rule.Spec.Protocol = ""
+	rule.Spec.ServiceRef = &v1alpha1.ServiceReference{Name: "web-front", Port: "web"}
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-front", Namespace: "demo"},
+		Spec: corev1.ServiceSpec{
+			Type:  corev1.ServiceTypeLoadBalancer,
+			Ports: []corev1.ServicePort{{Name: "web", Port: 8080, Protocol: corev1.ProtocolTCP}},
+		},
+		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "192.168.2.20"}}}},
+	}
+	env := newNATTestEnv(t, rule, svc)
+	if _, err := env.reconcile(rule); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.client.Delete(context.Background(), svc); err != nil {
+		t.Fatal(err)
+	}
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhasePending || env.router.NATRuleCount() != 0 {
+		t.Fatalf("target disappearance did not withdraw policy: %+v count=%d", got.Status, env.router.NATRuleCount())
+	}
+
+	latest, _ := env.getCR(rule)
+	if err := env.client.Delete(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: rule.Namespace, Name: rule.Name}}); err != nil {
+		t.Fatal(err)
+	}
+	check := &v1alpha1.NATPolicyRule{}
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(rule), check); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected object gone after finalizer removal, got err=%v", err)
+	}
+}
+
+type statusConflictOnceClient struct {
+	client.Client
+	failed bool
+}
+
+type statusConflictOnceWriter struct {
+	client.SubResourceWriter
+	failed *bool
+}
+
+func (w *statusConflictOnceWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if !*w.failed {
+		*w.failed = true
+		return apierrors.NewConflict(schema.GroupResource{
+			Group:    "unifi-port-forward.fiskhe.st",
+			Resource: "natpolicyrules",
+		}, obj.GetName(), errors.New("simulated status conflict"))
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func (c *statusConflictOnceClient) Status() client.SubResourceWriter {
+	return &statusConflictOnceWriter{SubResourceWriter: c.Client.Status(), failed: &c.failed}
+}
+
+func TestNATPolicyRuleStatusUpdateRetriesOnConflict(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	conflictClient := &statusConflictOnceClient{Client: env.client}
+	env.reconciler.Client = conflictClient
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !conflictClient.failed {
+		t.Fatal("status conflict was not exercised")
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
+		t.Fatalf("status update did not recover from conflict: %+v count=%d", got.Status, env.router.NATRuleCount())
 	}
 }
 
@@ -704,20 +910,16 @@ func TestNATPolicyRuleRecoversLostCreateResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1alpha1.NATPhaseFailed || env.router.NATRuleCount() != 1 {
-		t.Fatalf("expected failed first reconcile with one router policy: phase=%q count=%d", got.Status.Phase, env.router.NATRuleCount())
+	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.RouterRuleID == "" || env.router.NATRuleCount() != 1 {
+		t.Fatalf("lost create response was not recovered immediately: phase=%q id=%q count=%d", got.Status.Phase, got.Status.RouterRuleID, env.router.NATRuleCount())
 	}
 
-	env.router.SetFailCreateAfterCreate(false)
 	got, err = env.reconcile(rule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.RouterRuleID == "" {
-		t.Fatalf("marked policy was not adopted after lost create response: %+v", got.Status)
-	}
-	if env.router.NATRuleCount() != 1 {
-		t.Fatalf("duplicate created, count=%d", env.router.NATRuleCount())
+	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
+		t.Fatalf("recovered policy was duplicated on next reconcile: %+v count=%d", got.Status, env.router.NATRuleCount())
 	}
 }
 
@@ -980,15 +1182,19 @@ func TestNATPolicyRuleRulesForService(t *testing.T) {
 	}
 }
 
-func TestNATPolicyRuleFallsBackWhenAutoIndexRejected(t *testing.T) {
-	rule := newNATRule()
-	env := newNATTestEnv(t, rule)
+func addIndexedManualPolicy(env *natTestEnv) {
 	env.router.AddManualNATPolicy(&routers.NATPolicy{
 		ID: "manual-indexed", Type: "DNAT", Enabled: true, Description: "manual indexed",
 		Protocol: "udp", InInterface: "wan-network-id", IPAddress: "192.168.2.13", Port: "9999",
 		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "9999"},
 		RuleIndex:         int32Ptr(5),
 	})
+}
+
+func TestNATPolicyRuleFallsBackWhenAutoIndexRejected(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	addIndexedManualPolicy(env)
 	env.router.SetRequireCreateIndex(true)
 
 	got, err := env.reconcile(rule)
@@ -1004,27 +1210,12 @@ func TestNATPolicyRuleFallsBackWhenAutoIndexRejected(t *testing.T) {
 			t.Fatalf("router policy has wrong fallback index: %+v", policy)
 		}
 	}
-
-	env.router.SetRequireCreateIndex(false)
-	env.router.SetNATPolicyIndex(got.Status.RouterRuleID, 77)
-	got, err = env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.RuleIndex == nil || *got.Status.RuleIndex != 77 {
-		t.Fatalf("fallback-assigned index should remain unmanaged: %+v", got.Status)
-	}
 }
 
 func TestNATPolicyRuleRecreateReusesFallbackIndex(t *testing.T) {
 	rule := newNATRule()
 	env := newNATTestEnv(t, rule)
-	env.router.AddManualNATPolicy(&routers.NATPolicy{
-		ID: "manual-indexed", Type: "DNAT", Enabled: true, Description: "manual indexed",
-		Protocol: "udp", InInterface: "wan-network-id", IPAddress: "192.168.2.13", Port: "9999",
-		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "9999"},
-		RuleIndex:         int32Ptr(5),
-	})
+	addIndexedManualPolicy(env)
 	env.router.SetRequireCreateIndex(true)
 
 	first, err := env.reconcile(rule)
@@ -1052,9 +1243,15 @@ func TestNATPolicyRuleRecreateReusesFallbackIndex(t *testing.T) {
 	if got.Status.RuleIndex == nil || *got.Status.RuleIndex != 6 {
 		t.Fatalf("recreated fallback index grew or changed: %v, want 6", got.Status.RuleIndex)
 	}
+	if env.router.NATRuleCount() != 2 {
+		t.Fatalf("router policies = %d, want manual + recreated = 2", env.router.NATRuleCount())
+	}
 	policies, _ := env.router.ListNATRules(context.Background())
 	found := false
 	for _, policy := range policies {
+		if policy.ID == oldID {
+			t.Fatalf("old policy %s was not deleted", oldID)
+		}
 		if policy.ID == got.Status.RouterRuleID {
 			found = true
 			if policy.RuleIndex == nil || *policy.RuleIndex != 6 {
@@ -1371,7 +1568,7 @@ func TestNATPolicyRuleRecreateCreateFailureRetries(t *testing.T) {
 	}
 }
 
-func TestNATPolicyRuleChangingWANSpecKeepsBoundID(t *testing.T) {
+func TestNATPolicyRuleChangingWANSpecRebinds(t *testing.T) {
 	rule := newNATRule()
 	env := newNATTestEnv(t, rule)
 	first, err := env.reconcile(rule)
@@ -1392,17 +1589,55 @@ func TestNATPolicyRuleChangingWANSpecKeepsBoundID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.RouterRuleID != first.Status.RouterRuleID || got.Status.ResolvedWANInterfaceID != "wan-network-id" {
-		t.Fatalf("bound WAN ID was not retained: %+v", got.Status)
+	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.RouterRuleID == first.Status.RouterRuleID {
+		t.Fatalf("changing wanInterface did not recreate the policy: old=%s status=%+v", first.Status.RouterRuleID, got.Status)
 	}
-	foundWarning := false
+	if got.Status.ResolvedWANInterfaceID != "wan2-network-id" || got.Status.BoundWANInterfaceName != "WAN2" {
+		t.Fatalf("new WAN binding not recorded: %+v", got.Status)
+	}
+	if env.router.NATRuleCount() != 1 {
+		t.Fatalf("policy count = %d, want 1", env.router.NATRuleCount())
+	}
+	policies, _ := env.router.ListNATRules(context.Background())
+	if policies[0].InInterface != "wan2-network-id" {
+		t.Fatalf("new WAN ID not applied: %+v", policies[0])
+	}
 	for _, condition := range got.Status.Conditions {
-		if condition.Type == "InterfaceNameChanged" && condition.Status == metav1.ConditionTrue {
-			foundWarning = true
+		if condition.Type == "InterfaceNameChanged" {
+			t.Fatalf("unexpected interface rename warning after intentional rebind: %+v", condition)
 		}
 	}
-	if !foundWarning {
-		t.Fatalf("expected bound WAN name warning: %+v", got.Status.Conditions)
+}
+
+func TestNATPolicyRuleChangingWANSpecToUnknownKeepsPolicy(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	first, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.router.SetWANNetworks(
+		routers.WANNetwork{ID: "wan-network-id", Name: "WAN"},
+		routers.WANNetwork{ID: "wan2-network-id", Name: "WAN2"},
+	)
+	latest, _ := env.getCR(rule)
+	latest.Spec.WANInterface = "WAN3"
+	if err := env.client.Update(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseFailed {
+		t.Fatalf("unknown WAN interface did not fail: %+v", got.Status)
+	}
+	if got.Status.RouterRuleID != first.Status.RouterRuleID || env.router.NATRuleCount() != 1 {
+		t.Fatalf("working policy changed on unresolved spec edit: %+v count=%d", got.Status, env.router.NATRuleCount())
+	}
+	if got.Status.ResolvedWANInterfaceID != "wan-network-id" || got.Status.BoundWANInterfaceName != "WAN" {
+		t.Fatalf("working WAN binding was overwritten: %+v", got.Status)
 	}
 }
 

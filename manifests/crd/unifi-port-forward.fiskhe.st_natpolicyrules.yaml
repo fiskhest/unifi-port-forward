@@ -45,16 +45,30 @@ spec:
         description: NATPolicyRule is the Schema for DNAT policy rules.
         properties:
           apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
             type: string
           kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
             type: string
           metadata:
             type: object
           spec:
-            description: NATPolicyRuleSpec defines the desired state of a UniFi DNAT policy.
+            description: NATPolicyRuleSpec defines the desired state of a UniFi DNAT
+              policy.
             properties:
               description:
-                description: Description is a human-readable label. The controller appends its ownership marker.
+                description: |-
+                  Description is a human-readable label. The controller appends its
+                  ownership marker to this value.
                 maxLength: 128
                 type: string
               destinationIP:
@@ -62,37 +76,52 @@ spec:
                 format: ipv4
                 type: string
               destinationPort:
-                description: DestinationPort is the internal port the DNAT policy translates to.
+                description: DestinationPort is the internal port the DNAT policy
+                  translates to.
+                format: int32
                 maximum: 65535
                 minimum: 1
                 type: integer
               enabled:
                 default: true
-                description: Enabled controls whether the policy is active.
+                description: |-
+                  Enabled controls whether the policy is active. It is never deleted just
+                  because it is disabled.
                 type: boolean
               logging:
                 default: false
                 description: Logging enables logging of traffic matched by the policy.
                 type: boolean
               protocol:
-                description: Protocol is tcp, udp or both.
+                description: |-
+                  Protocol is tcp, udp or both. Explicit destinations require it.
+                  With serviceRef it may be inferred from the selected Service port.
                 enum:
                 - tcp
                 - udp
                 - both
                 type: string
               ruleIndex:
-                description: RuleIndex optionally pins the policy's position in the NAT rule set.
+                description: |-
+                  RuleIndex optionally pins the policy's position in the NAT rule set.
+                  When omitted the controller does not manage ordering.
+                format: int32
                 minimum: 0
                 type: integer
               serviceRef:
-                description: ServiceRef resolves both destination address and port.
+                description: |-
+                  ServiceRef resolves both destination address and port.
+                  Mutually exclusive with DestinationIP and DestinationPort.
                 properties:
                   name:
+                    description: Name is the Service name (required)
                     type: string
                   namespace:
+                    description: Namespace is the Service namespace (defaults to rule
+                      namespace)
                     type: string
                   port:
+                    description: Port is the service port name or number (required)
                     type: string
                 required:
                 - name
@@ -104,6 +133,7 @@ spec:
                 type: string
               wanPort:
                 description: WANPort is the single external port matched by this policy.
+                format: int32
                 maximum: 65535
                 minimum: 1
                 type: integer
@@ -113,8 +143,195 @@ spec:
             type: object
           status:
             description: NATPolicyRuleStatus defines the observed state of a NATPolicyRule.
+            properties:
+              boundWANInterfaceName:
+                description: |-
+                  BoundWANInterfaceName is the spec.wanInterface name that was resolved
+                  when the bound WAN network ID was recorded. This lets a UniFi-side rename
+                  follow the bound ID while an intentional spec change rebinds to the new
+                  name.
+                type: string
+              conditions:
+                description: Conditions represent the latest available observations
+                  of the rule's state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              conflicts:
+                description: Conflicts describes any router policies blocking this
+                  rule.
+                items:
+                  description: NATConflict describes a policy that overlaps the desired
+                    DNAT rule.
+                  properties:
+                    description:
+                      description: Description explains the conflict.
+                      type: string
+                    id:
+                      description: ID is the router resource ID.
+                      type: string
+                    interface:
+                      description: Interface is the conflicting policy's interface
+                        identifier.
+                      type: string
+                    kind:
+                      description: Kind is the router resource kind, for example NATPolicy
+                        or PortForward.
+                      type: string
+                    managed:
+                      description: Managed reports whether another NATPolicyRule appears
+                        to own the policy.
+                      type: boolean
+                    name:
+                      description: Name is a human-readable name or description of
+                        the conflicting policy.
+                      type: string
+                    port:
+                      description: Port is the conflicting port or port range.
+                      type: string
+                    protocol:
+                      description: Protocol is the conflicting protocol expression.
+                      type: string
+                  type: object
+                type: array
+              errorInfo:
+                description: ErrorInfo contains error details when phase is Failed.
+                properties:
+                  code:
+                    description: Code is the error code
+                    type: string
+                  lastFailureTime:
+                    description: LastFailureTime is when the error occurred
+                    format: date-time
+                    type: string
+                  message:
+                    description: Message is the error message
+                    type: string
+                  retryCount:
+                    description: RetryCount is the number of retry attempts
+                    type: integer
+                type: object
+              lastAppliedTime:
+                description: LastAppliedTime is when the rule was last applied.
+                format: date-time
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the generation observed by the
+                  controller.
+                format: int64
+                type: integer
+              phase:
+                description: Phase is the current phase of the rule.
+                enum:
+                - Pending
+                - Active
+                - Failed
+                - Unknown
+                type: string
+              resolvedDestinationIP:
+                description: ResolvedDestinationIP is the address traffic is translated
+                  to.
+                type: string
+              resolvedDestinationPort:
+                description: ResolvedDestinationPort is the port traffic is translated
+                  to.
+                format: int32
+                type: integer
+              resolvedProtocol:
+                description: ResolvedProtocol is the protocol actually applied.
+                type: string
+              resolvedWANInterfaceID:
+                description: ResolvedWANInterfaceID is the UniFi network ID bound
+                  to this rule.
+                type: string
+              routerRuleID:
+                description: RouterRuleID is the ID of the NAT policy on the router.
+                type: string
+              ruleIndex:
+                description: |-
+                  RuleIndex is the index observed on the router, including an index
+                  assigned by UniFi when spec.ruleIndex is omitted.
+                format: int32
+                type: integer
+              serviceStatus:
+                description: ServiceStatus contains Service resolution details when
+                  serviceRef is used.
+                properties:
+                  loadBalancerIP:
+                    description: LoadBalancerIP is the service's LoadBalancer IP
+                    type: string
+                  name:
+                    description: Name is the service name
+                    type: string
+                  namespace:
+                    description: Namespace is the service namespace
+                    type: string
+                  servicePort:
+                    description: ServicePort is the lowest resolved service port number
+                    format: int32
+                    type: integer
+                  servicePortName:
+                    description: ServicePortName is the resolved service port name
+                    type: string
+                  servicePorts:
+                    description: |-
+                      ServicePorts is the full resolved internal port spec, which may be a
+                      range or list when ExternalPort covers more than one port
+                    type: string
+                type: object
             type: object
-            x-kubernetes-preserve-unknown-fields: true
         type: object
     served: true
     storage: true

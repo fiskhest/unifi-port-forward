@@ -1,12 +1,18 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"unifi-port-forward/pkg/api/v1alpha1"
+	"unifi-port-forward/pkg/config"
+	"unifi-port-forward/pkg/ports"
 	"unifi-port-forward/pkg/routers"
+	"unifi-port-forward/testutils"
 
 	"github.com/filipowm/go-unifi/unifi"
+	"k8s.io/client-go/tools/record"
 )
 
 func TestDetectNATConflicts(t *testing.T) {
@@ -137,5 +143,66 @@ func TestDetectNATConflicts(t *testing.T) {
 				t.Fatalf("conflicts=%+v want conflict=%v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStandardPortForwardBlockedByNATPolicy(t *testing.T) {
+	router := testutils.NewMockNATRouter()
+	router.AddManualNATPolicy(&routers.NATPolicy{
+		ID: "nat-web", Type: "DNAT", Description: "web dnat", Protocol: "tcp",
+		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "8080"},
+	})
+
+	conflicting := []routers.PortConfig{
+		{DstPort: ports.MustParse("8080"), Protocol: "tcp"},
+		{DstPort: ports.MustParse("8075-8085"), Protocol: "tcp"},
+	}
+	for _, cfg := range conflicting {
+		if err := checkStandardPortForwardNATConflicts(context.Background(), router, cfg); !errors.Is(err, ErrPortForwardOverlaps) {
+			t.Fatalf("config %+v should be blocked by NAT policy, got %v", cfg, err)
+		}
+	}
+	allowed := []routers.PortConfig{
+		{DstPort: ports.MustParse("8080"), Protocol: "udp"},
+		{DstPort: ports.MustParse("8081"), Protocol: "tcp"},
+		{DstPort: ports.MustParse("8070-8079"), Protocol: "tcp"},
+	}
+	for _, cfg := range allowed {
+		if err := checkStandardPortForwardNATConflicts(context.Background(), router, cfg); err != nil {
+			t.Fatalf("config %+v should not conflict, got %v", cfg, err)
+		}
+	}
+
+	router.AddManualNATPolicy(&routers.NATPolicy{
+		ID: "nat-snat", Type: "SNAT", Description: "snat", Protocol: "tcp",
+		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "9090"},
+	})
+	if err := checkStandardPortForwardNATConflicts(context.Background(), router,
+		routers.PortConfig{DstPort: ports.MustParse("9090"), Protocol: "tcp"}); err != nil {
+		t.Fatalf("non-DNAT policy should not conflict: %v", err)
+	}
+
+	rule := &v1alpha1.PortForwardRule{}
+	reconciler := &PortForwardRuleReconciler{Router: router, Recorder: record.NewFakeRecorder(1)}
+	routerRule := routers.PortConfig{
+		DstPort: ports.MustParse("8080"), Protocol: "tcp",
+		DstIP: "192.168.2.10", FwdPort: ports.MustParse("8080"),
+	}
+	if err := reconciler.applyRouterRule(context.Background(), rule, routerRule.DstPort, routerRule); !errors.Is(err, ErrPortForwardOverlaps) {
+		t.Fatalf("applyRouterRule should reject NAT overlap, got %v", err)
+	}
+	if len(router.PortForwards) != 0 {
+		t.Fatalf("standard port forward was created despite NAT overlap: %+v", router.PortForwards)
+	}
+
+	pfReconciler := &PortForwardReconciler{Router: router, Config: &config.Config{}}
+	result, err := pfReconciler.executeOperations(context.Background(), []PortOperation{{
+		Type: OpCreate, Config: routerRule,
+	}})
+	if !errors.Is(err, ErrPortForwardOverlaps) || len(result.Failed) == 0 {
+		t.Fatalf("executeOperations should reject NAT overlap, result=%+v err=%v", result, err)
+	}
+	if len(router.PortForwards) != 0 {
+		t.Fatalf("standard port forward was created despite NAT overlap: %+v", router.PortForwards)
 	}
 }
