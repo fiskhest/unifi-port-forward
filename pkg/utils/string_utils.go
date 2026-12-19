@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 
+	"unifi-port-forward/pkg/config"
+
 	ctrlruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
@@ -93,8 +95,16 @@ func createUncachedClient(restConfig *rest.Config, scheme *ctrlruntime.Scheme) (
 
 // IsPortForwardRuleCRDAvailable checks if a PortForwardRule CRD is available for the given service
 func IsPortForwardRuleCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *ctrlruntime.Scheme) bool {
-	logger := ctrllog.FromContext(ctx).WithValues("function", "IsPortForwardRuleCRDAvailable")
-	crdName := "portforwardrules.unifi-port-forward.fiskhe.st"
+	return isCRDAvailable(ctx, restConfig, scheme, "IsPortForwardRuleCRDAvailable", config.PortForwardRulesCRDName)
+}
+
+// IsNATPolicyRuleCRDAvailable checks if the NATPolicyRule CRD is established.
+func IsNATPolicyRuleCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *ctrlruntime.Scheme) bool {
+	return isCRDAvailable(ctx, restConfig, scheme, "IsNATPolicyRuleCRDAvailable", config.NATPolicyRulesCRDName)
+}
+
+func isCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *ctrlruntime.Scheme, functionName, crdName string) bool {
+	logger := ctrllog.FromContext(ctx).WithValues("function", functionName)
 
 	logger.V(1).Info("Checking CRD availability", "crd_name", crdName)
 

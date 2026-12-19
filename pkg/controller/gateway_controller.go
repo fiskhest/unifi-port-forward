@@ -39,6 +39,8 @@ type GatewayReconciler struct {
 }
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	unlock := lockRouterMutations()
+	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("gateway", req.NamespacedName)
 
 	resourceKey := fmt.Sprintf("%s/%s", req.Namespace, req.Name)
@@ -222,6 +224,12 @@ func (r *GatewayReconciler) reconcileGatewayPortForwards(ctx context.Context, ga
 			SrcIP:     "any",
 			DstIP:     dstIP,
 			Protocol:  protocol,
+		}
+
+		if err := checkStandardPortForwardNATConflicts(ctx, r.Router, routerRule); err != nil {
+			logger.Error(err, "Failed to reconcile router rule due to NAT policy conflict",
+				"port", m.Ports, "protocol", protocol)
+			continue
 		}
 
 		existingRule, exists, checkErr := r.Router.CheckPort(ctx, m.Ports, protocol)

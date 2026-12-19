@@ -155,6 +155,11 @@ func IsPortForwardRuleCRDAvailable(ctx context.Context, restConfig *rest.Config,
 	return utils.IsPortForwardRuleCRDAvailable(ctx, restConfig, scheme)
 }
 
+// IsNATPolicyRuleCRDAvailable checks if the NATPolicyRule CRD is established.
+func IsNATPolicyRuleCRDAvailable(ctx context.Context, restConfig *rest.Config, scheme *runtime.Scheme) bool {
+	return utils.IsNATPolicyRuleCRDAvailable(ctx, restConfig, scheme)
+}
+
 // Port conflict tracking functions - delegates to utils package
 
 // CheckPortConflict checks if ports conflict with existing ports using utils package

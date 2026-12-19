@@ -57,6 +57,8 @@ type PortForwardReconciler struct {
 
 // Reconcile implements the reconciliation logic for Service resources
 func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	unlock := lockRouterMutations()
+	defer unlock()
 	logger := ctrllog.FromContext(ctx)
 	serviceKey := fmt.Sprintf("%s/%s", req.Namespace, req.Name)
 

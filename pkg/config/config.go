@@ -18,6 +18,7 @@ const (
 	CleanupStatusAnnotation   = "unifi-port-forward.fiskhe.st/cleanup-status"
 	CleanupAttemptsAnnotation = "unifi-port-forward.fiskhe.st/cleanup-attempts"
 	PortForwardRulesCRDName   = "portforwardrules.unifi-port-forward.fiskhe.st"
+	NATPolicyRulesCRDName     = "natpolicyrules.unifi-port-forward.fiskhe.st"
 )
 
 // Config holds the controller's runtime configuration.

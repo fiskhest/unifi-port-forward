@@ -254,6 +254,17 @@ func (r *PortForwardReconciler) executeOperations(ctx context.Context, operation
 	result := &OperationResult{}
 	var completedOperations []PortOperation
 
+	var conflictConfigs []routers.PortConfig
+	for _, op := range operations {
+		if op.Type == OpCreate || op.Type == OpUpdate {
+			conflictConfigs = append(conflictConfigs, op.Config)
+		}
+	}
+	if err := checkStandardPortForwardNATConflicts(ctx, r.Router, conflictConfigs...); err != nil {
+		result.Failed = append(result.Failed, err)
+		return result, err
+	}
+
 	if r.Config.Debug {
 		ctrllog.FromContext(ctx).V(1).Info("Executing port operations",
 			"total_operations", len(operations),

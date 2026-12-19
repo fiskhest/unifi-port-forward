@@ -111,6 +111,8 @@ func (r *PeriodicReconciler) performPeriodicReconciliation(ctx context.Context) 
 
 // performFullReconciliation performs the complete reconciliation process
 func (r *PeriodicReconciler) performFullReconciliation(ctx context.Context, startTime time.Time) error {
+	unlock := lockRouterMutations()
+	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("component", "periodic-reconciler")
 
 	allRouterRules, err := r.Router.ListAllPortForwards(ctx)
