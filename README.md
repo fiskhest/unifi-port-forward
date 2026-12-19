@@ -152,13 +152,23 @@ listener unless set explicitly), or an explicit IPv4 address and single port.
 depend on Envoy Gateway's generated Service names or a hardcoded VIP. The
 Gateway address is the first valid IPv4 in `Gateway.status.addresses` order (or
 the Gateway's `unifi-port-forward.fiskhe.st/dst-ip` annotation); IPv6 and
-hostname entries are ignored. If the Gateway is missing or has no usable
-listener, existing router rules are held and the rule reports `Pending` until
-the Gateway becomes resolvable again. This hold behavior applies to
-`gatewayRef`; target disappearance with `serviceRef` keeps its existing
-behavior (the DNAT policy is withdrawn). A `PortForwardRule` with `gatewayRef`
-resolves the destination only; use `NATPolicyRule` to preserve the real client
-source address.
+hostname entries are ignored, and multiple IPv4 addresses produce a warning in
+`status.gatewayStatus.message`. With a `NATPolicyRule`, listeners are matched on
+`destinationPort` when set, otherwise on `wanPort`; protocol and port are then
+inferred from those listeners unless explicitly set, and explicit values must
+still be backed by a matching listener. With a `PortForwardRule`, listener-based
+port resolution is 1:1 (each external port forwards to the same Gateway listener
+port), and explicit `destinationPort` mappings must be covered by listeners for
+the requested protocol.
+
+If the Gateway is missing or has no usable listener, existing router rules are
+held and the rule reports `Pending` until the Gateway becomes resolvable again.
+`status.gatewayStatus` records the latest resolution attempt: previously
+resolved address/port details are preserved alongside the error message while a
+target is held. This hold behavior applies to `gatewayRef`; target disappearance
+with `serviceRef` keeps its existing behavior (the DNAT policy is withdrawn). A
+`PortForwardRule` with `gatewayRef` resolves the destination only; use
+`NATPolicyRule` to preserve the real client source address.
 With a `serviceRef`, set `externalTrafficPolicy: Local` on the target Service to
 preserve the client IP; the default `Cluster` policy makes Kubernetes SNAT the
 source address. `wanInterface` is the exact name of a UniFi WAN network; the

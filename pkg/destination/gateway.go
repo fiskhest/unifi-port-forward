@@ -21,7 +21,7 @@ func (r *Resolver) ForGateway(gateway *gatewayv1.Gateway) (Destination, error) {
 
 	if ip, ok := gateway.Annotations[IPAnnotation]; ok && ip != "" {
 		if !isIPv4(ip) {
-			return Destination{}, fmt.Errorf("gateway %s %s annotation %q is not a valid IPv4 address", key, IPAnnotation, ip)
+			return Destination{}, fmt.Errorf("gateway %s annotation %s=%q is not a valid IPv4 address", key, IPAnnotation, ip)
 		}
 		return Destination{IP: ip, Source: SourceAnnotation}, nil
 	}

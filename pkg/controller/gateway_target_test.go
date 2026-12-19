@@ -40,7 +40,7 @@ func TestResolveGatewayNATTarget(t *testing.T) {
 		wantErr  bool
 	}{
 		{"derives tcp from https", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 443}, 443, "tcp", false},
-		{"derives udp", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 1}, 1, "", true},
+		{"missing listener errors", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 1}, 0, "", true},
 		{"duplicate hostnames are equivalent", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 443, Protocol: "tcp"}, 443, "tcp", false},
 		{"infers both", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 53}, 53, "both", false},
 		{"protocol both requires both listeners", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 80, Protocol: "both"}, 0, "", true},
@@ -80,23 +80,30 @@ func TestResolveGatewayNATTarget(t *testing.T) {
 	}
 }
 
+func intOrStringPtr(v intstr.IntOrString) *intstr.IntOrString {
+	return &v
+}
+
 func TestResolveGatewayPFPorts(t *testing.T) {
 	dp := intstr.FromInt32(8080)
 	cases := []struct {
-		name       string
-		listeners  []gatewayv1.Listener
-		spec       v1alpha1.PortForwardRuleSpec
-		want       string
-		wantErr    bool
-		external   string
-		checkPorts string
+		name      string
+		listeners []gatewayv1.Listener
+		spec      v1alpha1.PortForwardRuleSpec
+		want      string
+		wantErr   bool
+		external  string
 	}{
 		{
-			name:      "list covered by listeners",
-			listeners: []gatewayv1.Listener{testListener("http", 80, "HTTP"), testListener("https", 443, "HTTPS")},
-			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp"},
-			external:  "80,443",
-			want:      "80,443",
+			name: "list covered by listeners with duplicate hostnames",
+			listeners: []gatewayv1.Listener{
+				testListener("http", 80, "HTTP"),
+				testListener("http-alt", 80, "HTTP"),
+				testListener("https", 443, "HTTPS"),
+			},
+			spec:     v1alpha1.PortForwardRuleSpec{Protocol: "tcp"},
+			external: "80,443",
+			want:     "80,443",
 		},
 		{
 			name:      "range covered by listeners",
@@ -146,6 +153,49 @@ func TestResolveGatewayPFPorts(t *testing.T) {
 			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp", DestinationPort: &dp},
 			external:  "8443",
 			wantErr:   true,
+		},
+		{
+			name:      "explicit destination range covered by listeners",
+			listeners: []gatewayv1.Listener{testListener("a", 8080, "TCP"), testListener("b", 8081, "TCP")},
+			spec: v1alpha1.PortForwardRuleSpec{
+				Protocol:        "tcp",
+				DestinationPort: intOrStringPtr(intstr.FromString("8080-8081")),
+			},
+			external: "8443-8444",
+			want:     "8080-8081",
+		},
+		{
+			name:      "explicit destination range missing one listener",
+			listeners: []gatewayv1.Listener{testListener("a", 8080, "TCP")},
+			spec: v1alpha1.PortForwardRuleSpec{
+				Protocol:        "tcp",
+				DestinationPort: intOrStringPtr(intstr.FromString("8080-8081")),
+			},
+			external: "8443-8444",
+			wantErr:  true,
+		},
+		{
+			name: "explicit destination both requires both listeners",
+			listeners: []gatewayv1.Listener{
+				testListener("dns-tcp", 53, "TCP"),
+				testListener("dns-udp", 53, "UDP"),
+			},
+			spec: v1alpha1.PortForwardRuleSpec{
+				Protocol:        "both",
+				DestinationPort: intOrStringPtr(intstr.FromInt32(53)),
+			},
+			external: "8443",
+			want:     "53",
+		},
+		{
+			name:      "explicit destination both missing udp",
+			listeners: []gatewayv1.Listener{testListener("dns-tcp", 53, "TCP")},
+			spec: v1alpha1.PortForwardRuleSpec{
+				Protocol:        "both",
+				DestinationPort: intOrStringPtr(intstr.FromInt32(53)),
+			},
+			external: "8443",
+			wantErr:  true,
 		},
 	}
 	for _, tc := range cases {

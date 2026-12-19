@@ -46,12 +46,21 @@ func gatewayObjectKey(ruleNamespace string, ref *v1alpha1.GatewayReference) clie
 	return client.ObjectKey{Namespace: gatewayNamespace(ruleNamespace, ref), Name: ref.Name}
 }
 
-func gatewayStatusForError(ruleNamespace string, ref *v1alpha1.GatewayReference, message string) *v1alpha1.GatewayStatus {
-	return &v1alpha1.GatewayStatus{
+func gatewayStatusForError(ruleNamespace string, ref *v1alpha1.GatewayReference, existing *v1alpha1.GatewayStatus, message string) *v1alpha1.GatewayStatus {
+	status := &v1alpha1.GatewayStatus{
 		Name:      ref.Name,
 		Namespace: gatewayNamespace(ruleNamespace, ref),
 		Message:   message,
 	}
+	if existing != nil && existing.Name == status.Name && existing.Namespace == status.Namespace {
+		status.Address = existing.Address
+		status.DestinationPorts = existing.DestinationPorts
+	}
+	return status
+}
+
+func matchesGatewayRef(ruleNamespace string, ref *v1alpha1.GatewayReference, gateway *gatewayv1.Gateway) bool {
+	return ref != nil && ref.Name == gateway.Name && gatewayNamespace(ruleNamespace, ref) == gateway.Namespace
 }
 
 func resolveGatewayRef(ctx context.Context, c client.Client, ref *v1alpha1.GatewayReference, ruleNamespace string) (*gatewayv1.Gateway, destination.Destination, error) {
@@ -82,18 +91,35 @@ func listenerTransport(protocol gatewayv1.ProtocolType) (string, bool) {
 	}
 }
 
-// gatewayTransportsAt returns the supported transports (tcp/udp) of Gateway
-// listeners on the given port. Listeners sharing a port and transport are
+// gatewayListenerCoverage returns, per supported transport, which requested
+// ports have a Gateway listener. Listeners sharing a port and transport are
 // equivalent for forwarding, regardless of hostname.
-func gatewayTransportsAt(gateway *gatewayv1.Gateway, port int) map[string]bool {
-	transports := make(map[string]bool)
+func gatewayListenerCoverage(gateway *gatewayv1.Gateway, wanted ports.Spec) map[string]map[int]bool {
+	coverage := make(map[string]map[int]bool)
 	for _, listener := range gateway.Spec.Listeners {
-		if int(listener.Port) != port {
+		transport, ok := listenerTransport(listener.Protocol)
+		if !ok {
 			continue
 		}
-		if transport, ok := listenerTransport(listener.Protocol); ok {
-			transports[transport] = true
+		port := int(listener.Port)
+		if !wanted.Contains(port) {
+			continue
 		}
+		if coverage[transport] == nil {
+			coverage[transport] = make(map[int]bool)
+		}
+		coverage[transport][port] = true
+	}
+	return coverage
+}
+
+// gatewayTransportsAt returns the supported transports (tcp/udp) of Gateway
+// listeners on the given port.
+func gatewayTransportsAt(gateway *gatewayv1.Gateway, port int) map[string]bool {
+	coverage := gatewayListenerCoverage(gateway, ports.FromPort(port))
+	transports := make(map[string]bool, len(coverage))
+	for transport := range coverage {
+		transports[transport] = true
 	}
 	return transports
 }
@@ -111,7 +137,7 @@ func inferGatewayProtocol(transports map[string]bool) string {
 	}
 }
 
-func resolveGatewayNATTarget(gateway *gatewayv1.Gateway, rule *v1alpha1.NATPolicyRule) (port int32, protocol string, err error) {
+func resolveGatewayNATTarget(gateway *gatewayv1.Gateway, rule *v1alpha1.NATPolicyRule) (int32, string, error) {
 	targetPort := int(rule.Spec.WANPort)
 	if rule.Spec.DestinationPort != nil {
 		targetPort = int(*rule.Spec.DestinationPort)
@@ -124,24 +150,20 @@ func resolveGatewayNATTarget(gateway *gatewayv1.Gateway, rule *v1alpha1.NATPolic
 
 	switch rule.Spec.Protocol {
 	case "":
-		protocol = inferGatewayProtocol(transports)
+		return int32(targetPort), inferGatewayProtocol(transports), nil
 	case protocolTCP, protocolUDP:
 		if !transports[rule.Spec.Protocol] {
 			return 0, "", fmt.Errorf("gateway %s has no %s listener on port %d", key, rule.Spec.Protocol, targetPort)
 		}
-		protocol = rule.Spec.Protocol
+		return int32(targetPort), rule.Spec.Protocol, nil
 	case protocolBoth:
 		if !transports[protocolTCP] || !transports[protocolUDP] {
 			return 0, "", fmt.Errorf("gateway %s does not have both TCP and UDP listeners on port %d", key, targetPort)
 		}
-		protocol = protocolBoth
+		return int32(targetPort), protocolBoth, nil
 	default:
 		return 0, "", fmt.Errorf("unsupported protocol %q", rule.Spec.Protocol)
 	}
-	if protocol == "" {
-		return 0, "", fmt.Errorf("gateway %s has no supported listener on port %d", key, targetPort)
-	}
-	return int32(targetPort), protocol, nil
 }
 
 func validateGatewayListenerCoverage(gateway *gatewayv1.Gateway, wanted ports.Spec, protocol string) error {
@@ -149,20 +171,10 @@ func validateGatewayListenerCoverage(gateway *gatewayv1.Gateway, wanted ports.Sp
 	if protocol == protocolBoth {
 		protocols = []string{protocolTCP, protocolUDP}
 	}
+	coverage := gatewayListenerCoverage(gateway, wanted)
 	key := fmt.Sprintf("%s/%s", gateway.Namespace, gateway.Name)
 	for _, proto := range protocols {
-		covered := make(map[int]bool)
-		for _, listener := range gateway.Spec.Listeners {
-			transport, ok := listenerTransport(listener.Protocol)
-			if !ok || transport != proto {
-				continue
-			}
-			port := int(listener.Port)
-			if wanted.Contains(port) {
-				covered[port] = true
-			}
-		}
-		if len(covered) != wanted.Count() {
+		if len(coverage[proto]) != wanted.Count() {
 			return fmt.Errorf("gateway %s has no %s listener covering ports %s", key, proto, wanted)
 		}
 	}

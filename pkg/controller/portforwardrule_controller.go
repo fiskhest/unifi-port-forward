@@ -87,7 +87,7 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if isGatewayTargetUnavailable(err) {
 			logger.Info("Gateway target unavailable, holding current port forward rule", "error", err.Error())
 			rule.Status.ServiceStatus = nil
-			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, err.Error())
+			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, err.Error())
 			r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhasePending, err.Error())
 			return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
 		}
@@ -598,7 +598,7 @@ func (r *PortForwardRuleReconciler) updateRuleStatusWithRetry(ctx context.Contex
 
 		rule.Status.Conditions = updatedConditions
 		if phase == v1alpha1.PhasePending && rule.Spec.GatewayRef != nil {
-			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, errorMsg)
+			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, errorMsg)
 		}
 
 		// Update error info if failed or waiting for a target
@@ -783,7 +783,7 @@ func (r *PortForwardRuleReconciler) rulesForGateway(ctx context.Context, obj cli
 		if ref == nil {
 			continue
 		}
-		if ref.Name == gateway.Name && gatewayNamespace(rule.Namespace, ref) == gateway.Namespace {
+		if matchesGatewayRef(rule.Namespace, ref, gateway) {
 			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
 		}
 	}

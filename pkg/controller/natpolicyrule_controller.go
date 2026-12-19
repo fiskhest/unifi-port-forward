@@ -112,7 +112,7 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			logger.Info("Gateway target unavailable, holding current NAT policy", "error", err.Error())
 			rule.Status.ServiceStatus = nil
 			if rule.Spec.GatewayRef != nil {
-				rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, err.Error())
+				rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, err.Error())
 			}
 			r.setCondition(rule, v1alpha1.NATPhasePending, "TargetUnresolved", err.Error(), nil)
 			_ = r.updateStatus(ctx, rule)
@@ -824,7 +824,7 @@ func (r *NATPolicyRuleReconciler) rulesForGateway(ctx context.Context, obj clien
 		if ref == nil {
 			continue
 		}
-		if ref.Name == gateway.Name && gatewayNamespace(rule.Namespace, ref) == gateway.Namespace {
+		if matchesGatewayRef(rule.Namespace, ref, gateway) {
 			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
 		}
 	}
