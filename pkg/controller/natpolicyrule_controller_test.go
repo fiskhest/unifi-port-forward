@@ -1016,6 +1016,57 @@ func TestNATPolicyRuleFallsBackWhenAutoIndexRejected(t *testing.T) {
 	}
 }
 
+func TestNATPolicyRuleRecreateReusesFallbackIndex(t *testing.T) {
+	rule := newNATRule()
+	env := newNATTestEnv(t, rule)
+	env.router.AddManualNATPolicy(&routers.NATPolicy{
+		ID: "manual-indexed", Type: "DNAT", Enabled: true, Description: "manual indexed",
+		Protocol: "udp", InInterface: "wan-network-id", IPAddress: "192.168.2.13", Port: "9999",
+		DestinationFilter: routers.NATFilter{FilterType: "ADDRESS_AND_PORT", Port: "9999"},
+		RuleIndex:         int32Ptr(5),
+	})
+	env.router.SetRequireCreateIndex(true)
+
+	first, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status.RuleIndex == nil || *first.Status.RuleIndex != 6 {
+		t.Fatalf("initial fallback index = %v, want 6", first.Status.RuleIndex)
+	}
+	oldID := first.Status.RouterRuleID
+	latest, _ := env.getCR(rule)
+	newIP := "192.168.2.11"
+	latest.Spec.DestinationIP = &newIP
+	if err := env.client.Update(context.Background(), latest); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.RouterRuleID == oldID {
+		t.Fatalf("policy was not recreated: %+v oldID=%s", got.Status, oldID)
+	}
+	if got.Status.RuleIndex == nil || *got.Status.RuleIndex != 6 {
+		t.Fatalf("recreated fallback index grew or changed: %v, want 6", got.Status.RuleIndex)
+	}
+	policies, _ := env.router.ListNATRules(context.Background())
+	found := false
+	for _, policy := range policies {
+		if policy.ID == got.Status.RouterRuleID {
+			found = true
+			if policy.RuleIndex == nil || *policy.RuleIndex != 6 {
+				t.Fatalf("recreated policy index = %v, want 6", policy.RuleIndex)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("recreated policy %s not found", got.Status.RouterRuleID)
+	}
+}
+
 func TestNATPolicyRuleRemovingExplicitIndexLeavesIndex(t *testing.T) {
 	rule := newNATRule()
 	rule.Spec.RuleIndex = int32Ptr(33)

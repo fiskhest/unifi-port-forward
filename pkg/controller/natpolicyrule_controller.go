@@ -250,7 +250,7 @@ func (r *NATPolicyRuleReconciler) applyDesired(ctx context.Context, rule *v1alph
 	}
 
 	if owned == nil {
-		if err := r.createPolicy(ctx, rule, desired, policies); err != nil {
+		if err := r.createPolicy(ctx, rule, desired, policies, ""); err != nil {
 			return natApplyUnchanged, err
 		}
 		return natApplyCreated, nil
@@ -267,7 +267,7 @@ func (r *NATPolicyRuleReconciler) applyDesired(ctx context.Context, rule *v1alph
 			return natApplyUnchanged, fmt.Errorf("deleting NAT policy for recreation: %w", err)
 		}
 		clearAppliedNATStatus(rule)
-		if err := r.createPolicy(ctx, rule, desired, policies); err != nil {
+		if err := r.createPolicy(ctx, rule, desired, policies, owned.ID); err != nil {
 			return natApplyUnchanged, fmt.Errorf("recreating NAT policy: %w", err)
 		}
 		return natApplyRecreated, nil
@@ -290,13 +290,13 @@ func (r *NATPolicyRuleReconciler) applyDesired(ctx context.Context, rule *v1alph
 	return natApplyUpdated, nil
 }
 
-func (r *NATPolicyRuleReconciler) createPolicy(ctx context.Context, rule *v1alpha1.NATPolicyRule, desired *routers.NATPolicy, policies []*routers.NATPolicy) error {
+func (r *NATPolicyRuleReconciler) createPolicy(ctx context.Context, rule *v1alpha1.NATPolicyRule, desired *routers.NATPolicy, policies []*routers.NATPolicy, excludeID string) error {
 	created, err := r.Router.CreateNATRule(ctx, desired)
 	if err != nil && desired.RuleIndex == nil && isDuplicateRuleIndexError(err) {
 		// Some controllers reject an omitted rule_index with "duplicate
 		// rule_index" when an existing policy has no index. Retry once with the
 		// next free index while keeping the index unmanaged in desired state.
-		if fallback := nextRuleIndex(policies); fallback != nil {
+		if fallback := nextRuleIndex(policies, excludeID); fallback != nil {
 			withIndex := *desired
 			withIndex.RuleIndex = fallback
 			created, err = r.Router.CreateNATRule(ctx, &withIndex)
@@ -473,10 +473,16 @@ func isDuplicateRuleIndexError(err error) bool {
 	return errors.As(err, &serverErr) && strings.Contains(strings.ToLower(serverErr.Message), "duplicate rule_index")
 }
 
-func nextRuleIndex(policies []*routers.NATPolicy) *int32 {
+func nextRuleIndex(policies []*routers.NATPolicy, excludeID string) *int32 {
 	next := int32(1)
 	for _, policy := range policies {
+		if excludeID != "" && policy.ID == excludeID {
+			continue
+		}
 		if policy.RuleIndex != nil && *policy.RuleIndex >= next {
+			if *policy.RuleIndex == int32(^uint32(0)>>1) {
+				return nil
+			}
 			next = *policy.RuleIndex + 1
 		}
 	}
