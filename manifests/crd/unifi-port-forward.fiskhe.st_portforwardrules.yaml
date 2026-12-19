@@ -71,8 +71,9 @@ spec:
                 maxLength: 256
                 type: string
               destinationIP:
-                description: DestinationIP is the target IP address (mutually exclusive
-                  with ServiceRef)
+                description: |-
+                  DestinationIP is the target IP address (mutually exclusive with ServiceRef
+                  and GatewayRef)
                 format: ipv4
                 type: string
               destinationPort:
@@ -99,6 +100,21 @@ spec:
                   comma-separated list of either ("80,443,8000-8100"). UniFi accepts at
                   most 15 comma-separated elements.
                 x-kubernetes-int-or-string: true
+              gatewayRef:
+                description: |-
+                  GatewayRef references a Gateway API Gateway for destination address
+                  resolution. Mutually exclusive with ServiceRef and DestinationIP.
+                properties:
+                  name:
+                    description: Name is the Gateway name (required)
+                    type: string
+                  namespace:
+                    description: Namespace is the Gateway namespace (defaults to rule
+                      namespace)
+                    type: string
+                required:
+                - name
+                type: object
               interface:
                 default: wan
                 description: Interface specifies the network interface
@@ -270,6 +286,27 @@ spec:
                   The print column reads this rather than spec.externalPort, which may hold
                   either a number or a string and so cannot be rendered by a single column.
                 type: string
+              gatewayStatus:
+                description: GatewayStatus contains Gateway resolution status when
+                  gatewayRef is used
+                properties:
+                  address:
+                    description: Address is the resolved IPv4 destination address
+                    type: string
+                  destinationPorts:
+                    description: DestinationPorts is the resolved internal destination
+                      port spec
+                    type: string
+                  message:
+                    description: Message contains resolution warnings or errors
+                    type: string
+                  name:
+                    description: Name is the Gateway name
+                    type: string
+                  namespace:
+                    description: Namespace is the Gateway namespace
+                    type: string
+                type: object
               lastAppliedTime:
                 description: LastAppliedTime is when the rule was last applied
                 format: date-time

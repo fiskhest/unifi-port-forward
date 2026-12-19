@@ -1,0 +1,170 @@
+package controller
+
+import (
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"unifi-port-forward/pkg/api/v1alpha1"
+	"unifi-port-forward/pkg/ports"
+)
+
+func testGateway(listeners ...gatewayv1.Listener) *gatewayv1.Gateway {
+	return &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "eg-shared", Namespace: "infra"},
+		Spec:       gatewayv1.GatewaySpec{Listeners: listeners},
+	}
+}
+
+func testListener(name string, port int32, protocol gatewayv1.ProtocolType) gatewayv1.Listener {
+	return gatewayv1.Listener{Name: gatewayv1.SectionName(name), Port: gatewayv1.PortNumber(port), Protocol: protocol}
+}
+
+func TestResolveGatewayNATTarget(t *testing.T) {
+	gw := testGateway(
+		testListener("http", 80, gatewayv1.HTTPProtocolType),
+		testListener("https", 443, gatewayv1.HTTPSProtocolType),
+		testListener("https-alt", 443, gatewayv1.TLSProtocolType),
+		testListener("dns-tcp", 53, gatewayv1.TCPProtocolType),
+		testListener("dns-udp", 53, gatewayv1.UDPProtocolType),
+		testListener("alt-udp", 9443, gatewayv1.UDPProtocolType),
+	)
+	cases := []struct {
+		name     string
+		view     gatewayv1.Gateway
+		rule     v1alpha1.NATPolicyRuleSpec
+		wantPort int32
+		wantProt string
+		wantErr  bool
+	}{
+		{"derives tcp from https", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 443}, 443, "tcp", false},
+		{"derives udp", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 1}, 1, "", true},
+		{"duplicate hostnames are equivalent", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 443, Protocol: "tcp"}, 443, "tcp", false},
+		{"infers both", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 53}, 53, "both", false},
+		{"protocol both requires both listeners", *gw, v1alpha1.NATPolicyRuleSpec{WANPort: 80, Protocol: "both"}, 0, "", true},
+		{"explicit override with matching listener", *gw, v1alpha1.NATPolicyRuleSpec{
+			WANPort: 8443, DestinationPort: int32Ptr(9443), Protocol: "udp",
+		}, 9443, "udp", false},
+		{"explicit override requires listener", *gw, v1alpha1.NATPolicyRuleSpec{
+			WANPort: 8443, DestinationPort: int32Ptr(9999), Protocol: "udp",
+		}, 0, "", true},
+		{"explicit override requires matching protocol", *gw, v1alpha1.NATPolicyRuleSpec{
+			WANPort: 8443, DestinationPort: int32Ptr(443), Protocol: "udp",
+		}, 0, "", true},
+		{"explicit port infers protocol from listener", *gw, v1alpha1.NATPolicyRuleSpec{
+			WANPort: 8443, DestinationPort: int32Ptr(53),
+		}, 53, "both", false},
+		{"explicit protocol requires listener", *gw, v1alpha1.NATPolicyRuleSpec{
+			WANPort: 843, Protocol: "tcp",
+		}, 0, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := &v1alpha1.NATPolicyRule{Spec: tc.rule}
+			port, proto, err := resolveGatewayNATTarget(&tc.view, rule)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %d/%s", port, proto)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if port != tc.wantPort || proto != tc.wantProt {
+				t.Fatalf("got %d/%s, want %d/%s", port, proto, tc.wantPort, tc.wantProt)
+			}
+		})
+	}
+}
+
+func TestResolveGatewayPFPorts(t *testing.T) {
+	dp := intstr.FromInt32(8080)
+	cases := []struct {
+		name       string
+		listeners  []gatewayv1.Listener
+		spec       v1alpha1.PortForwardRuleSpec
+		want       string
+		wantErr    bool
+		external   string
+		checkPorts string
+	}{
+		{
+			name:      "list covered by listeners",
+			listeners: []gatewayv1.Listener{testListener("http", 80, "HTTP"), testListener("https", 443, "HTTPS")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp"},
+			external:  "80,443",
+			want:      "80,443",
+		},
+		{
+			name:      "range covered by listeners",
+			listeners: []gatewayv1.Listener{testListener("a", 8000, "TCP"), testListener("b", 8001, "TCP")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp"},
+			external:  "8000-8001",
+			want:      "8000-8001",
+		},
+		{
+			name:      "missing listener",
+			listeners: []gatewayv1.Listener{testListener("http", 80, "HTTP")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp"},
+			external:  "80,443",
+			wantErr:   true,
+		},
+		{
+			name:      "both requires tcp and udp",
+			listeners: []gatewayv1.Listener{testListener("dns-tcp", 53, "TCP"), testListener("dns-udp", 53, "UDP")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "both"},
+			external:  "53",
+			want:      "53",
+		},
+		{
+			name:      "both missing udp",
+			listeners: []gatewayv1.Listener{testListener("dns-tcp", 53, "TCP")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "both"},
+			external:  "53",
+			wantErr:   true,
+		},
+		{
+			name:      "explicit destinationPort with matching listener",
+			listeners: []gatewayv1.Listener{testListener("alt", 8080, "TCP")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp", DestinationPort: &dp},
+			external:  "8443",
+			want:      "8080",
+		},
+		{
+			name:      "explicit destinationPort requires listener",
+			listeners: nil,
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp", DestinationPort: &dp},
+			external:  "8443",
+			wantErr:   true,
+		},
+		{
+			name:      "explicit destinationPort requires matching protocol",
+			listeners: []gatewayv1.Listener{testListener("udp-alt", 8080, "UDP")},
+			spec:      v1alpha1.PortForwardRuleSpec{Protocol: "tcp", DestinationPort: &dp},
+			external:  "8443",
+			wantErr:   true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := testGateway(tc.listeners...)
+			rule := &v1alpha1.PortForwardRule{Spec: tc.spec}
+			got, err := resolveGatewayPFPorts(gw, rule, ports.MustParse(tc.external))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %s", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.String() != tc.want {
+				t.Fatalf("got %q, want %q", got.String(), tc.want)
+			}
+		})
+	}
+}

@@ -44,9 +44,33 @@ type resolvedNATTarget struct {
 	Port          int32
 	Protocol      string
 	ServiceStatus *v1alpha1.ServiceStatus
+	GatewayStatus *v1alpha1.GatewayStatus
 }
 
 func (r *NATPolicyRuleReconciler) resolveNATTarget(ctx context.Context, rule *v1alpha1.NATPolicyRule) (resolvedNATTarget, error) {
+	if rule.Spec.GatewayRef != nil {
+		gateway, dest, err := resolveGatewayRef(ctx, r.Client, rule.Spec.GatewayRef, rule.Namespace)
+		if err != nil {
+			return resolvedNATTarget{}, err
+		}
+		port, protocol, err := resolveGatewayNATTarget(gateway, rule)
+		if err != nil {
+			return resolvedNATTarget{}, gatewayTargetUnavailable("%v", err)
+		}
+		return resolvedNATTarget{
+			IP:       dest.IP,
+			Port:     port,
+			Protocol: protocol,
+			GatewayStatus: &v1alpha1.GatewayStatus{
+				Name:             gateway.Name,
+				Namespace:        gateway.Namespace,
+				Address:          dest.IP,
+				DestinationPorts: strconv.Itoa(int(port)),
+				Message:          dest.Warning,
+			},
+		}, nil
+	}
+
 	if rule.Spec.ServiceRef == nil {
 		if rule.Spec.DestinationIP == nil || rule.Spec.DestinationPort == nil || rule.Spec.Protocol == "" {
 			return resolvedNATTarget{}, definitiveResolutionError("explicit destination requires destinationIP, destinationPort and protocol")

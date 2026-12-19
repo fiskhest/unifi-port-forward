@@ -108,8 +108,10 @@ standalone `PortForwardRule` with an explicit `destinationIP`.
 - [CRD: portforwardrule-serviceref.yaml](crds/portforwardrule-serviceref.yaml)
 - [CRD: portforwardrule-standalone.yaml](crds/portforwardrule-standalone.yaml)
 - [CRD: portforwardrule-range.yaml](crds/portforwardrule-range.yaml)
+- [CRD: portforwardrule-gatewayref.yaml](crds/portforwardrule-gatewayref.yaml)
 - [CRD: natpolicyrule-serviceref.yaml](crds/natpolicyrule-serviceref.yaml)
 - [CRD: natpolicyrule-explicit.yaml](crds/natpolicyrule-explicit.yaml)
+- [CRD: natpolicyrule-gatewayref.yaml](crds/natpolicyrule-gatewayref.yaml)
 
 
 # Behavior

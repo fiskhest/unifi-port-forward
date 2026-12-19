@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 const natFinalizer = "unifi-port-forward.fiskhe.st/nat-policy-protection"
@@ -107,6 +108,16 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	target, err := r.resolveNATTarget(ctx, rule)
 	if err != nil {
+		if isGatewayTargetUnavailable(err) {
+			logger.Info("Gateway target unavailable, holding current NAT policy", "error", err.Error())
+			rule.Status.ServiceStatus = nil
+			if rule.Spec.GatewayRef != nil {
+				rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, err.Error())
+			}
+			r.setCondition(rule, v1alpha1.NATPhasePending, "TargetUnresolved", err.Error(), nil)
+			_ = r.updateStatus(ctx, rule)
+			return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+		}
 		if isDefinitiveResolutionError(err) {
 			// Desired state no longer names a target: withdraw any live policy.
 			if delErr := r.withdrawOwnedPolicy(ctx, rule); delErr != nil {
@@ -189,6 +200,7 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	rule.Status.ResolvedDestinationPort = target.Port
 	rule.Status.ResolvedProtocol = target.Protocol
 	rule.Status.ServiceStatus = target.ServiceStatus
+	rule.Status.GatewayStatus = target.GatewayStatus
 	now := metav1.Now()
 	rule.Status.LastAppliedTime = &now
 	r.setCondition(rule, v1alpha1.NATPhaseActive, "PolicyApplied", "DNAT policy applied to router", nil)
@@ -378,6 +390,7 @@ func clearAppliedNATStatus(rule *v1alpha1.NATPolicyRule) {
 	rule.Status.ResolvedDestinationPort = 0
 	rule.Status.ResolvedProtocol = ""
 	rule.Status.ServiceStatus = nil
+	rule.Status.GatewayStatus = nil
 }
 
 func (r *NATPolicyRuleReconciler) resolveWANInterface(ctx context.Context, rule *v1alpha1.NATPolicyRule) (interfaceID, warning string, err error) {
@@ -791,7 +804,31 @@ func (r *NATPolicyRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NATPolicyRule{}).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.rulesForService)).
+		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.rulesForGateway)).
 		Complete(r)
+}
+
+func (r *NATPolicyRuleReconciler) rulesForGateway(ctx context.Context, obj client.Object) []reconcile.Request {
+	gateway, ok := obj.(*gatewayv1.Gateway)
+	if !ok {
+		return nil
+	}
+	var list v1alpha1.NATPolicyRuleList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		rule := &list.Items[i]
+		ref := rule.Spec.GatewayRef
+		if ref == nil {
+			continue
+		}
+		if ref.Name == gateway.Name && gatewayNamespace(rule.Namespace, ref) == gateway.Namespace {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
+		}
+	}
+	return requests
 }
 
 func (r *NATPolicyRuleReconciler) rulesForService(ctx context.Context, obj client.Object) []reconcile.Request {

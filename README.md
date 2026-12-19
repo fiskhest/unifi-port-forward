@@ -115,9 +115,9 @@ Optionally, one can install Custom Resource Definition (CRD)
 kubectl apply -f manifests/crd
 ```
 
-There are two types of CRD-based port forward rules, serviceref and standalone.
-Serviceref makes a mapping to a running kubernetes service, while standalone can be used to create port forward for external services.
-With serviceref, both the destination IP and the internal port are resolved from the Service, so `destinationPort` is only used by standalone rules.
+There are three types of CRD-based port forward rules: serviceref, gatewayref and standalone.
+Serviceref makes a mapping to a running kubernetes service, gatewayref resolves the destination IP from a Gateway API `Gateway`, and standalone can be used to create a port forward for external services.
+With serviceref, both the destination IP and the internal port are resolved from the Service, so `destinationPort` is only used by standalone rules. With gatewayref, `destinationPort` may be set as an explicit internal port mapping, but the ports must still be covered by Gateway listeners for the rule's protocol; without `destinationPort`, the listeners must cover the external ports and protocol.
 ``` bash
 kubectl apply -f examples/crds/portforwardrule-serviceref.yaml
 kubectl apply -f examples/crds/portforwardrule-standalone.yaml
@@ -144,8 +144,21 @@ kubectl apply -f examples/crds/natpolicyrule-serviceref.yaml
 ```
 
 A DNAT rule matches one WAN interface, one WAN port, and one protocol (`tcp`,
-`udp`, or `both`). The target is either a `serviceRef` (LoadBalancer or NodePort,
-resolved like `PortForwardRule`) or an explicit IPv4 address and single port.
+`udp`, or `both`). The target is a `serviceRef` (LoadBalancer or NodePort,
+resolved like `PortForwardRule`), a `gatewayRef` (address from
+`Gateway.status.addresses`, with port/protocol inferred from a matching Gateway
+listener unless set explicitly), or an explicit IPv4 address and single port.
+`gatewayRef` is the preferred way to target a Gateway because it does not
+depend on Envoy Gateway's generated Service names or a hardcoded VIP. The
+Gateway address is the first valid IPv4 in `Gateway.status.addresses` order (or
+the Gateway's `unifi-port-forward.fiskhe.st/dst-ip` annotation); IPv6 and
+hostname entries are ignored. If the Gateway is missing or has no usable
+listener, existing router rules are held and the rule reports `Pending` until
+the Gateway becomes resolvable again. This hold behavior applies to
+`gatewayRef`; target disappearance with `serviceRef` keeps its existing
+behavior (the DNAT policy is withdrawn). A `PortForwardRule` with `gatewayRef`
+resolves the destination only; use `NATPolicyRule` to preserve the real client
+source address.
 With a `serviceRef`, set `externalTrafficPolicy: Local` on the target Service to
 preserve the client IP; the default `Cluster` policy makes Kubernetes SNAT the
 source address. `wanInterface` is the exact name of a UniFi WAN network; the

@@ -1,0 +1,19 @@
+apiVersion: unifi-port-forward.fiskhe.st/v1alpha1
+kind: PortForwardRule
+metadata:
+  name: eg-shared-http
+  namespace: ingress
+spec:
+  externalPort: 80
+  protocol: tcp
+  # gatewayRef resolves the destination IP from Gateway.status.addresses.
+  # Without destinationPort, the Gateway listener on port 80 provides the
+  # internal port. Set destinationPort to map explicitly (for example WAN 8443
+  # to a Gateway listener on port 443); the mapped port must be covered by a
+  # matching Gateway listener.
+  gatewayRef:
+    name: eg-shared
+    namespace: gateway-infra
+  enabled: true
+  description: "Forward HTTP to the eg-shared Gateway"
+  interface: "wan"

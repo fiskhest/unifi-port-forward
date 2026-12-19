@@ -32,7 +32,12 @@ type PortForwardRuleSpec struct {
 	// DestinationPort is neither needed nor used alongside it.
 	ServiceRef *ServiceReference `json:"serviceRef,omitempty"`
 
-	// DestinationIP is the target IP address (mutually exclusive with ServiceRef)
+	// GatewayRef references a Gateway API Gateway for destination address
+	// resolution. Mutually exclusive with ServiceRef and DestinationIP.
+	GatewayRef *GatewayReference `json:"gatewayRef,omitempty"`
+
+	// DestinationIP is the target IP address (mutually exclusive with ServiceRef
+	// and GatewayRef)
 	// +kubebuilder:validation:Format=ipv4
 	DestinationIP *string `json:"destinationIP,omitempty"`
 
@@ -124,6 +129,34 @@ type ServiceReference struct {
 	Port string `json:"port"`
 }
 
+// GatewayReference references a Gateway API Gateway
+type GatewayReference struct {
+	// Name is the Gateway name (required)
+	// +kubebuilder:required
+	Name string `json:"name"`
+
+	// Namespace is the Gateway namespace (defaults to rule namespace)
+	Namespace *string `json:"namespace,omitempty"`
+}
+
+// GatewayStatus contains status information about the referenced Gateway
+type GatewayStatus struct {
+	// Name is the Gateway name
+	Name string `json:"name,omitempty"`
+
+	// Namespace is the Gateway namespace
+	Namespace string `json:"namespace,omitempty"`
+
+	// Address is the resolved IPv4 destination address
+	Address string `json:"address,omitempty"`
+
+	// DestinationPorts is the resolved internal destination port spec
+	DestinationPorts string `json:"destinationPorts,omitempty"`
+
+	// Message contains resolution warnings or errors
+	Message string `json:"message,omitempty"`
+}
+
 // PortForwardRuleStatus defines the observed state of PortForwardRule
 type PortForwardRuleStatus struct {
 	// Phase is the current phase of the rule
@@ -146,6 +179,9 @@ type PortForwardRuleStatus struct {
 
 	// ServiceStatus contains service-specific status
 	ServiceStatus *ServiceStatus `json:"serviceStatus,omitempty"`
+
+	// GatewayStatus contains Gateway resolution status when gatewayRef is used
+	GatewayStatus *GatewayStatus `json:"gatewayStatus,omitempty"`
 
 	// Conditions represent the latest available observations of the rule's state
 	Conditions []metav1.Condition `json:"conditions,omitempty"`

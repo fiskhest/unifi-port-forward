@@ -126,6 +126,30 @@ func (r *PortForwardRule) validateSpec() field.ErrorList {
 		allErrs = append(allErrs, r.validateServiceRef(specPath.Child("serviceRef"))...)
 	}
 
+	// Validate gateway reference if specified
+	if r.Spec.GatewayRef != nil {
+		allErrs = append(allErrs, validateGatewayReference(r.Spec.GatewayRef, specPath.Child("gatewayRef"))...)
+	}
+
+	return allErrs
+}
+
+func validateGatewayReference(ref *GatewayReference, path *field.Path) field.ErrorList {
+	var allErrs field.ErrorList
+	if !isValidDNSName(ref.Name) {
+		allErrs = append(allErrs, field.Invalid(
+			path.Child("name"),
+			ref.Name,
+			"gateway name must be a valid DNS name",
+		))
+	}
+	if ref.Namespace != nil && !isValidDNSName(*ref.Namespace) {
+		allErrs = append(allErrs, field.Invalid(
+			path.Child("namespace"),
+			*ref.Namespace,
+			"namespace must be a valid DNS name",
+		))
+	}
 	return allErrs
 }
 
@@ -174,12 +198,13 @@ func isValidDNSName(name string) bool {
 	return matched
 }
 
-// validateMutuallyExclusiveFields validates that serviceRef and destinationIP are mutually exclusive
+// validateMutuallyExclusiveFields validates the destination source fields
 func (r *PortForwardRule) validateMutuallyExclusiveFields() field.ErrorList {
 	var allErrs field.ErrorList
 	specPath := field.NewPath("spec")
 
 	hasServiceRef := r.Spec.ServiceRef != nil
+	hasGatewayRef := r.Spec.GatewayRef != nil
 	hasDestinationIP := r.Spec.DestinationIP != nil
 
 	if hasServiceRef && hasDestinationIP {
@@ -188,11 +213,23 @@ func (r *PortForwardRule) validateMutuallyExclusiveFields() field.ErrorList {
 			"destinationIP cannot be specified when serviceRef is specified",
 		))
 	}
+	if hasGatewayRef && hasServiceRef {
+		allErrs = append(allErrs, field.Forbidden(
+			specPath.Child("gatewayRef"),
+			"gatewayRef cannot be specified when serviceRef is specified",
+		))
+	}
+	if hasGatewayRef && hasDestinationIP {
+		allErrs = append(allErrs, field.Forbidden(
+			specPath.Child("destinationIP"),
+			"destinationIP cannot be specified when gatewayRef is specified",
+		))
+	}
 
-	if !hasServiceRef && !hasDestinationIP {
+	if !hasServiceRef && !hasGatewayRef && !hasDestinationIP {
 		allErrs = append(allErrs, field.Required(
 			specPath,
-			"either serviceRef or destinationIP must be specified",
+			"either serviceRef, gatewayRef or destinationIP must be specified",
 		))
 	}
 
