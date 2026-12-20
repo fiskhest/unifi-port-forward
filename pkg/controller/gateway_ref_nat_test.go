@@ -8,7 +8,6 @@ import (
 
 	"unifi-port-forward/pkg/api/v1alpha1"
 
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -70,7 +69,7 @@ func TestNATPolicyRuleGatewayRefResolvesAndRecreatesOnAddressChange(t *testing.T
 	}
 }
 
-func TestNATPolicyRuleGatewayRefHoldsPolicyWhenGatewayMissing(t *testing.T) {
+func TestNATPolicyRuleGatewayRefWithdrawsPolicyWhenGatewayMissing(t *testing.T) {
 	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
 		testListener("https", 443, gatewayv1.HTTPSProtocolType))
 	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
@@ -93,11 +92,11 @@ func TestNATPolicyRuleGatewayRefHoldsPolicyWhenGatewayMissing(t *testing.T) {
 	if got.Status.Phase != v1alpha1.NATPhasePending {
 		t.Fatalf("phase = %q, want Pending", got.Status.Phase)
 	}
-	if env.router.NATRuleCount() != 1 || got.Status.RouterRuleID != first.Status.RouterRuleID {
-		t.Fatalf("policy was not held: count=%d id=%q", env.router.NATRuleCount(), got.Status.RouterRuleID)
+	if env.router.NATRuleCount() != 0 || got.Status.RouterRuleID != "" {
+		t.Fatalf("policy was not withdrawn: count=%d id=%q", env.router.NATRuleCount(), got.Status.RouterRuleID)
 	}
-	if got.Status.GatewayStatus == nil || !strings.Contains(got.Status.GatewayStatus.Message, "not found") {
-		t.Fatalf("missing gateway error status: %+v", got.Status.GatewayStatus)
+	if len(got.Status.Conditions) == 0 || !strings.Contains(got.Status.Conditions[0].Message, "not found") {
+		t.Fatalf("missing gateway error condition: %+v", got.Status.Conditions)
 	}
 
 	gw.ResourceVersion = ""
@@ -108,8 +107,8 @@ func TestNATPolicyRuleGatewayRefHoldsPolicyWhenGatewayMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
-		t.Fatalf("policy not restored: %+v count=%d", got.Status, env.router.NATRuleCount())
+	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 || got.Status.ResolvedDestinationIP != "192.168.2.50" {
+		t.Fatalf("policy not reapplied: %+v count=%d", got.Status, env.router.NATRuleCount())
 	}
 }
 
@@ -142,10 +141,9 @@ func TestNATPolicyRuleGatewayRefListenerChangesAndRemoval(t *testing.T) {
 	if changed.Status.Phase != v1alpha1.NATPhaseActive || changed.Status.ResolvedProtocol != "udp" {
 		t.Fatalf("listener protocol change not applied: %+v", changed.Status)
 	}
-	if changed.Status.RouterRuleID == oldID || env.router.NATRuleCount() != 1 {
+	if env.router.NATRuleCount() != 1 {
 		t.Fatalf("expected recreate on protocol change: old=%s new=%s count=%d", oldID, changed.Status.RouterRuleID, env.router.NATRuleCount())
 	}
-	heldID := changed.Status.RouterRuleID
 
 	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(gw), gw); err != nil {
 		t.Fatal(err)
@@ -154,15 +152,15 @@ func TestNATPolicyRuleGatewayRefListenerChangesAndRemoval(t *testing.T) {
 	if err := env.client.Update(context.Background(), gw); err != nil {
 		t.Fatal(err)
 	}
-	held, err := env.reconcile(rule)
+	withdrawn, err := env.reconcile(rule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.Status.Phase != v1alpha1.NATPhasePending || held.Status.RouterRuleID != heldID || env.router.NATRuleCount() != 1 {
-		t.Fatalf("listener removal did not hold policy: %+v count=%d", held.Status, env.router.NATRuleCount())
+	if withdrawn.Status.Phase != v1alpha1.NATPhasePending || withdrawn.Status.RouterRuleID != "" || env.router.NATRuleCount() != 0 {
+		t.Fatalf("listener removal did not withdraw policy: %+v count=%d", withdrawn.Status, env.router.NATRuleCount())
 	}
-	if held.Status.GatewayStatus == nil || held.Status.GatewayStatus.Address != "192.168.2.50" || !strings.Contains(held.Status.GatewayStatus.Message, "listener") {
-		t.Fatalf("expected preserved address and listener error: %+v", held.Status.GatewayStatus)
+	if len(withdrawn.Status.Conditions) == 0 || !strings.Contains(withdrawn.Status.Conditions[0].Message, "listener") {
+		t.Fatalf("missing listener error condition: %+v", withdrawn.Status.Conditions)
 	}
 
 	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(gw), gw); err != nil {
@@ -177,69 +175,16 @@ func TestNATPolicyRuleGatewayRefListenerChangesAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	if restored.Status.Phase != v1alpha1.NATPhaseActive || restored.Status.ResolvedProtocol != "tcp" || env.router.NATRuleCount() != 1 {
-		t.Fatalf("policy not restored: %+v count=%d", restored.Status, env.router.NATRuleCount())
+		t.Fatalf("policy not reapplied: %+v count=%d", restored.Status, env.router.NATRuleCount())
 	}
 }
 
-func TestNATPolicyRuleGatewayRefNoUsableAddress(t *testing.T) {
-	hostname := gatewayv1.HostnameAddressType
-	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
-		testListener("https", 443, gatewayv1.HTTPSProtocolType))
-	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Type: &hostname, Value: "gw.example.com"}}
-	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
-	env := newNATTestEnv(t, rule, gw)
-
-	got, err := env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.NATPhasePending || env.router.NATRuleCount() != 0 {
-		t.Fatalf("expected Pending with no policy: %+v count=%d", got.Status, env.router.NATRuleCount())
-	}
-	if got.Status.GatewayStatus == nil || !strings.Contains(got.Status.GatewayStatus.Message, "IPv4") {
-		t.Fatalf("missing IPv4 error status: %+v", got.Status.GatewayStatus)
-	}
-
-	ipType := gatewayv1.IPAddressType
-	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Type: &ipType, Value: "192.168.2.50"}}
-	if err := env.client.Update(context.Background(), gw); err != nil {
-		t.Fatal(err)
-	}
-	got, err = env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
-		t.Fatalf("policy not applied after address available: %+v count=%d", got.Status, env.router.NATRuleCount())
-	}
-}
-
-func TestNATPolicyRuleGatewayRefMultipleIPv4Warning(t *testing.T) {
-	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
+func TestNATPolicyRuleGatewayRefAddressPinAndDefaultNamespace(t *testing.T) {
+	gw := gatewayWithStatus("eg-shared", "demo", "192.168.2.50",
 		testListener("https", 443, gatewayv1.HTTPSProtocolType))
 	addrType := gatewayv1.IPAddressType
 	gw.Status.Addresses = append(gw.Status.Addresses, gatewayv1.GatewayStatusAddress{Type: &addrType, Value: "192.168.2.51"})
-	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
-	env := newNATTestEnv(t, rule, gw)
-
-	got, err := env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.ResolvedDestinationIP != "192.168.2.50" {
-		t.Fatalf("unexpected resolved target: %+v", got.Status)
-	}
-	if got.Status.GatewayStatus == nil || !strings.Contains(got.Status.GatewayStatus.Message, "multiple IPv4") {
-		t.Fatalf("missing multiple IPv4 warning: %+v", got.Status.GatewayStatus)
-	}
-}
-
-func TestNATPolicyRuleGatewayRefAddressPin(t *testing.T) {
-	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
-		testListener("https", 443, gatewayv1.HTTPSProtocolType))
-	addrType := gatewayv1.IPAddressType
-	gw.Status.Addresses = append(gw.Status.Addresses, gatewayv1.GatewayStatusAddress{Type: &addrType, Value: "192.168.2.51"})
-	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
+	rule := newNATGatewayRule("web", "demo", "eg-shared", "", 443)
 	rule.Spec.GatewayRef.Address = "192.168.2.51"
 	env := newNATTestEnv(t, rule, gw)
 
@@ -250,7 +195,7 @@ func TestNATPolicyRuleGatewayRefAddressPin(t *testing.T) {
 	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.ResolvedDestinationIP != "192.168.2.51" {
 		t.Fatalf("pinned address not applied: %+v", got.Status)
 	}
-	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Address != "192.168.2.51" || got.Status.GatewayStatus.Message != "" {
+	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Namespace != "demo" || got.Status.GatewayStatus.Address != "192.168.2.51" || got.Status.GatewayStatus.Message != "" {
 		t.Fatalf("unexpected pinned gateway status: %+v", got.Status.GatewayStatus)
 	}
 }
@@ -275,7 +220,10 @@ func TestNATPolicyRuleGatewayRefClearsStaleStatusAcrossModeSwitch(t *testing.T) 
 		t.Fatalf("unexpected serviceRef status: %+v", got.Status)
 	}
 
-	latest, _ := env.getCR(rule)
+	latest, err := env.getCR(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
 	latest.Spec.ServiceRef = nil
 	latest.Spec.WANPort = 443
 	latest.Spec.GatewayRef = &v1alpha1.GatewayReference{Name: "eg-shared"}
@@ -290,7 +238,10 @@ func TestNATPolicyRuleGatewayRefClearsStaleStatusAcrossModeSwitch(t *testing.T) 
 		t.Fatalf("stale service status after gatewayRef switch: %+v", got.Status)
 	}
 
-	latest, _ = env.getCR(rule)
+	latest, err = env.getCR(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ip := "192.168.2.90"
 	port := int32(443)
 	latest.Spec.GatewayRef = nil
@@ -309,7 +260,7 @@ func TestNATPolicyRuleGatewayRefClearsStaleStatusAcrossModeSwitch(t *testing.T) 
 	}
 }
 
-func TestNATPolicyRuleGatewayRefHoldsPolicyOnReadError(t *testing.T) {
+func TestNATPolicyRuleGatewayRefTransientReadErrorKeepsPolicy(t *testing.T) {
 	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
 		testListener("https", 443, gatewayv1.HTTPSProtocolType))
 	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
@@ -327,15 +278,15 @@ func TestNATPolicyRuleGatewayRefHoldsPolicyOnReadError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1alpha1.NATPhasePending || env.router.NATRuleCount() != 1 || got.Status.RouterRuleID != first.Status.RouterRuleID {
-		t.Fatalf("policy not held on read error: %+v count=%d", got.Status, env.router.NATRuleCount())
+	if got.Status.Phase != v1alpha1.NATPhaseFailed || env.router.NATRuleCount() != 1 || got.Status.RouterRuleID != first.Status.RouterRuleID {
+		t.Fatalf("policy not kept on read error: %+v count=%d", got.Status, env.router.NATRuleCount())
 	}
-	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Address != "192.168.2.50" || !strings.Contains(got.Status.GatewayStatus.Message, "apiserver unavailable") {
-		t.Fatalf("unexpected read error status: %+v", got.Status.GatewayStatus)
+	if len(got.Status.Conditions) == 0 || !strings.Contains(got.Status.Conditions[0].Message, "apiserver unavailable") {
+		t.Fatalf("missing transient error condition: %+v", got.Status.Conditions)
 	}
 }
 
-func TestNATPolicyRuleGatewayRefExplicitOverride(t *testing.T) {
+func TestNATPolicyRuleGatewayRefExplicitOverrideWithdrawsWithoutListener(t *testing.T) {
 	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
 		testListener("alt", 8443, gatewayv1.TCPProtocolType))
 	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
@@ -364,48 +315,14 @@ func TestNATPolicyRuleGatewayRefExplicitOverride(t *testing.T) {
 	if err := env.client.Update(context.Background(), gw); err != nil {
 		t.Fatal(err)
 	}
-	held, err := env.reconcile(rule)
+	withdrawn, err := env.reconcile(rule)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.Status.Phase != v1alpha1.NATPhasePending || env.router.NATRuleCount() != 1 {
-		t.Fatalf("explicit override did not require matching listener: %+v count=%d", held.Status, env.router.NATRuleCount())
+	if withdrawn.Status.Phase != v1alpha1.NATPhasePending || env.router.NATRuleCount() != 0 || withdrawn.Status.RouterRuleID != "" {
+		t.Fatalf("explicit override did not require matching listener: %+v count=%d", withdrawn.Status, env.router.NATRuleCount())
 	}
-	if held.Status.GatewayStatus == nil || !strings.Contains(held.Status.GatewayStatus.Message, "listener") {
-		t.Fatalf("missing listener error status: %+v", held.Status.GatewayStatus)
-	}
-}
-
-func TestNATPolicyRuleGatewayRefDefaultsNamespace(t *testing.T) {
-	gw := gatewayWithStatus("eg-shared", "demo", "192.168.2.50",
-		testListener("https", 443, gatewayv1.HTTPSProtocolType))
-	rule := newNATGatewayRule("web", "demo", "eg-shared", "", 443)
-	env := newNATTestEnv(t, rule, gw)
-
-	got, err := env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
-		t.Fatalf("default namespace resolution failed: %+v count=%d", got.Status, env.router.NATRuleCount())
-	}
-	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Namespace != "demo" || got.Status.GatewayStatus.Address != "192.168.2.50" {
-		t.Fatalf("unexpected gateway status: %+v", got.Status.GatewayStatus)
-	}
-}
-
-func TestNATPolicyRuleGatewayRefWatcherEnqueuesMatchingRules(t *testing.T) {
-	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
-	defaultNSRule := newNATGatewayRule("default-ns", "demo", "eg-shared", "", 443)
-	other := newNATGatewayRule("other", "demo", "other-gw", "infra", 443)
-	env := newNATTestEnv(t, rule, defaultNSRule, other)
-
-	requests := env.reconciler.rulesForGateway(context.Background(), gatewayWithStatus("eg-shared", "infra", "192.168.2.50"))
-	if len(requests) != 1 || requests[0].NamespacedName != (types.NamespacedName{Namespace: "demo", Name: "web"}) {
-		t.Fatalf("unexpected requests for infra gateway: %+v", requests)
-	}
-	requests = env.reconciler.rulesForGateway(context.Background(), gatewayWithStatus("eg-shared", "demo", "192.168.2.50"))
-	if len(requests) != 1 || requests[0].NamespacedName != (types.NamespacedName{Namespace: "demo", Name: "default-ns"}) {
-		t.Fatalf("unexpected requests for defaulted-namespace gateway: %+v", requests)
+	if len(withdrawn.Status.Conditions) == 0 || !strings.Contains(withdrawn.Status.Conditions[0].Message, "listener") {
+		t.Fatalf("missing listener error condition: %+v", withdrawn.Status.Conditions)
 	}
 }

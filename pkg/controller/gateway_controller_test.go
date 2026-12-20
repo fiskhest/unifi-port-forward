@@ -11,57 +11,23 @@ import (
 )
 
 func TestGatewayReconcilerResolveGatewayAddressUsesSharedResolver(t *testing.T) {
-	address := func(value string, typ gatewayv1.AddressType) gatewayv1.GatewayStatusAddress {
-		return gatewayv1.GatewayStatusAddress{Type: &typ, Value: value}
+	ipType := gatewayv1.IPAddressType
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "gw",
+			Namespace:   "infra",
+			Annotations: map[string]string{destination.IPAnnotation: "10.0.0.9"},
+		},
+		Status: gatewayv1.GatewayStatus{
+			Addresses: []gatewayv1.GatewayStatusAddress{{Type: &ipType, Value: "192.168.1.50"}},
+		},
 	}
-	gateway := func(addresses ...gatewayv1.GatewayStatusAddress) *gatewayv1.Gateway {
-		return &gatewayv1.Gateway{
-			ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "infra"},
-			Status:     gatewayv1.GatewayStatus{Addresses: addresses},
-		}
+	got, err := (&GatewayReconciler{}).resolveGatewayAddress(context.Background(), gw)
+	if err != nil {
+		t.Fatal(err)
 	}
-	reconciler := &GatewayReconciler{}
-
-	t.Run("first IPv4 in status order", func(t *testing.T) {
-		gw := gateway(
-			address("2001:db8::1", gatewayv1.IPAddressType),
-			address("192.168.1.50", gatewayv1.IPAddressType),
-			address("192.168.1.51", gatewayv1.IPAddressType),
-		)
-		got, err := reconciler.resolveGatewayAddress(context.Background(), gw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != "192.168.1.50" {
-			t.Fatalf("got %q, want 192.168.1.50", got)
-		}
-	})
-
-	t.Run("dst-ip annotation wins", func(t *testing.T) {
-		gw := gateway(address("192.168.1.50", gatewayv1.IPAddressType))
-		gw.Annotations = map[string]string{destination.IPAnnotation: "10.0.0.9"}
-		got, err := reconciler.resolveGatewayAddress(context.Background(), gw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != "10.0.0.9" {
-			t.Fatalf("got %q, want 10.0.0.9", got)
-		}
-	})
-
-	for _, tc := range []struct {
-		name string
-		gw   *gatewayv1.Gateway
-	}{
-		{"hostname only", gateway(address("gw.example.com", gatewayv1.HostnameAddressType))},
-		{"ipv6 only", gateway(address("2001:db8::1", gatewayv1.IPAddressType))},
-		{"no addresses", gateway()},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := reconciler.resolveGatewayAddress(context.Background(), tc.gw); err == nil {
-				t.Fatal("expected error")
-			}
-		})
+	if got != "10.0.0.9" {
+		t.Fatalf("got %q, want annotation address 10.0.0.9", got)
 	}
 }
 

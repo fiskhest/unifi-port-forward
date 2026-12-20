@@ -49,6 +49,11 @@ unifi-port-forward.fiskhe.st/mapping: "TCP:80,UDP:50000-50100"
 Commas separate mappings here too, so repeat the protocol for several discrete
 ports (`"TCP:80,TCP:443"`) - that yields one rule per entry.
 
+The destination address resolves like a `gatewayRef` CRD target: a valid IPv4
+`unifi-port-forward.fiskhe.st/dst-ip` annotation on the Gateway wins, otherwise
+the first valid IPv4 address in `.status.addresses` is used. IPv6 and hostname
+status entries are ignored.
+
 # Service types
 
 | Type | Forwards to | Notes |

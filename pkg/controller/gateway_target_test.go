@@ -7,6 +7,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"unifi-port-forward/pkg/api/v1alpha1"
@@ -103,6 +104,49 @@ func TestResolveGatewayNATTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRulesForGatewayEnqueuesMatchingRules(t *testing.T) {
+	env := newNATTestEnv(t,
+		newNATGatewayRule("nat-web", "demo", "eg-shared", "infra", 443),
+		newNATGatewayRule("nat-default", "demo", "eg-shared", "", 443),
+		newNATGatewayRule("nat-other", "demo", "other-gw", "infra", 443),
+		newPFRGatewayRule("pf-web", "demo", "eg-shared", "infra", "8080"),
+		newPFRGatewayRule("pf-default", "demo", "eg-shared", "", "8080"),
+		newPFRGatewayRule("pf-other", "demo", "other-gw", "infra", "8080"),
+	)
+	pfReconciler := &PortForwardRuleReconciler{Client: env.client}
+
+	check := func(name string, requests []reconcile.Request, want ...client.ObjectKey) {
+		t.Helper()
+		if len(requests) != len(want) {
+			t.Fatalf("%s: got %d requests, want %d: %+v", name, len(requests), len(want), requests)
+		}
+		seen := make(map[client.ObjectKey]bool, len(requests))
+		for _, request := range requests {
+			seen[request.NamespacedName] = true
+		}
+		for _, key := range want {
+			if !seen[key] {
+				t.Errorf("%s: missing request for %s: %+v", name, key, requests)
+			}
+		}
+	}
+
+	infraGateway := gatewayWithStatus("eg-shared", "infra", "192.168.2.50")
+	demoGateway := gatewayWithStatus("eg-shared", "demo", "192.168.2.50")
+	check("nat infra gateway",
+		env.reconciler.rulesForGateway(context.Background(), infraGateway),
+		client.ObjectKey{Namespace: "demo", Name: "nat-web"})
+	check("port-forward infra gateway",
+		pfReconciler.rulesForGateway(context.Background(), infraGateway),
+		client.ObjectKey{Namespace: "demo", Name: "pf-web"})
+	check("nat defaulted gateway namespace",
+		env.reconciler.rulesForGateway(context.Background(), demoGateway),
+		client.ObjectKey{Namespace: "demo", Name: "nat-default"})
+	check("port-forward defaulted gateway namespace",
+		pfReconciler.rulesForGateway(context.Background(), demoGateway),
+		client.ObjectKey{Namespace: "demo", Name: "pf-default"})
 }
 
 func intOrStringPtr(v intstr.IntOrString) *intstr.IntOrString {

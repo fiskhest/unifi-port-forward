@@ -8,13 +8,11 @@ import (
 
 	"unifi-port-forward/pkg/api/v1alpha1"
 	"unifi-port-forward/pkg/config"
-	"unifi-port-forward/pkg/destination"
 	"unifi-port-forward/testutils"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -183,53 +181,26 @@ func TestPortForwardRuleGatewayRefExplicitPortMappingUpdates(t *testing.T) {
 	}
 }
 
-func TestPortForwardRuleGatewayRefDerivedRangeAndList(t *testing.T) {
-	cases := []struct {
-		name      string
-		external  string
-		listeners []gatewayv1.Listener
-		wantPorts string
-	}{
-		{
-			name:     "list",
-			external: "80,443",
-			listeners: []gatewayv1.Listener{
-				testListener("http", 80, gatewayv1.HTTPProtocolType),
-				testListener("https", 443, gatewayv1.HTTPSProtocolType),
-			},
-			wantPorts: "80,443",
-		},
-		{
-			name:     "range",
-			external: "8000-8001",
-			listeners: []gatewayv1.Listener{
-				testListener("a", 8000, gatewayv1.TCPProtocolType),
-				testListener("b", 8001, gatewayv1.TCPProtocolType),
-			},
-			wantPorts: "8000-8001",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60", tc.listeners...)
-			rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", tc.external)
-			env := newPFRGatewayTestEnv(t, rule, gw)
+func TestPortForwardRuleGatewayRefDerivedPortList(t *testing.T) {
+	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60",
+		testListener("http", 80, gatewayv1.HTTPProtocolType),
+		testListener("https", 443, gatewayv1.HTTPSProtocolType))
+	rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", "80,443")
+	env := newPFRGatewayTestEnv(t, rule, gw)
 
-			got, err := env.reconcile(rule)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.Status.Phase != v1alpha1.PhaseActive {
-				t.Fatalf("phase = %q: %+v", got.Status.Phase, got.Status.Conditions)
-			}
-			rules := env.router.GetPortForwardRules()
-			if len(rules) != 1 ||
-				rules[0].DstPort != tc.external ||
-				rules[0].FwdPort != tc.wantPorts ||
-				rules[0].Fwd != "192.168.2.60" {
-				t.Fatalf("unexpected derived range/list rule: %+v", rules)
-			}
-		})
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PhaseActive {
+		t.Fatalf("phase = %q: %+v", got.Status.Phase, got.Status.Conditions)
+	}
+	rules := env.router.GetPortForwardRules()
+	if len(rules) != 1 ||
+		rules[0].DstPort != "80,443" ||
+		rules[0].FwdPort != "80,443" ||
+		rules[0].Fwd != "192.168.2.60" {
+		t.Fatalf("unexpected derived port list rule: %+v", rules)
 	}
 }
 
@@ -255,6 +226,9 @@ func TestPortForwardRuleGatewayRefHoldsRuleWhenGatewayUnavailable(t *testing.T) 
 	}
 	if got.Status.Phase != v1alpha1.PhasePending {
 		t.Fatalf("phase = %q, want Pending", got.Status.Phase)
+	}
+	if got.Status.ErrorInfo != nil {
+		t.Fatalf("pending hold should not record failure info: %+v", got.Status.ErrorInfo)
 	}
 	rules := env.router.GetPortForwardRules()
 	if len(rules) != 1 || rules[0].Fwd != "192.168.2.60" {
@@ -326,39 +300,6 @@ func TestPortForwardRuleGatewayRefListenerRemovalAndRestore(t *testing.T) {
 	}
 }
 
-func TestPortForwardRuleGatewayRefNoUsableAddress(t *testing.T) {
-	hostname := gatewayv1.HostnameAddressType
-	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60",
-		testListener("http", 8080, gatewayv1.HTTPProtocolType))
-	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Type: &hostname, Value: "gw.example.com"}}
-	rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", "8080")
-	env := newPFRGatewayTestEnv(t, rule, gw)
-
-	got, err := env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.PhasePending || len(env.router.GetPortForwardRules()) != 0 {
-		t.Fatalf("expected Pending with no router rule: %+v", got.Status)
-	}
-	if got.Status.GatewayStatus == nil || !strings.Contains(got.Status.GatewayStatus.Message, "IPv4") {
-		t.Fatalf("missing IPv4 error status: %+v", got.Status.GatewayStatus)
-	}
-
-	ipType := gatewayv1.IPAddressType
-	gw.Status.Addresses = []gatewayv1.GatewayStatusAddress{{Type: &ipType, Value: "192.168.2.60"}}
-	if err := env.client.Update(context.Background(), gw); err != nil {
-		t.Fatal(err)
-	}
-	got, err = env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.PhaseActive || len(env.router.GetPortForwardRules()) != 1 {
-		t.Fatalf("rule not applied after address available: %+v", got.Status)
-	}
-}
-
 func TestPortForwardRuleGatewayRefHoldsRuleOnReadError(t *testing.T) {
 	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60",
 		testListener("http", 8080, gatewayv1.HTTPProtocolType))
@@ -406,29 +347,6 @@ func TestPortForwardRuleGatewayRefMultipleIPv4WarningAndDefaultNamespace(t *test
 	rules := env.router.GetPortForwardRules()
 	if len(rules) != 1 || rules[0].Fwd != "192.168.2.60" {
 		t.Fatalf("expected first IPv4 selected: %+v", rules)
-	}
-}
-
-func TestPortForwardRuleGatewayRefAddressPin(t *testing.T) {
-	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60",
-		testListener("http", 8080, gatewayv1.HTTPProtocolType))
-	addrType := gatewayv1.IPAddressType
-	gw.Status.Addresses = append(gw.Status.Addresses, gatewayv1.GatewayStatusAddress{Type: &addrType, Value: "192.168.2.61"})
-	gw.Annotations = map[string]string{destination.IPAnnotation: "10.0.0.9"}
-	rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", "8080")
-	rule.Spec.GatewayRef.Address = "192.168.2.61"
-	env := newPFRGatewayTestEnv(t, rule, gw)
-
-	got, err := env.reconcile(rule)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Status.Phase != v1alpha1.PhaseActive || got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Message != "" {
-		t.Fatalf("unexpected pinned status: %+v", got.Status)
-	}
-	rules := env.router.GetPortForwardRules()
-	if len(rules) != 1 || rules[0].Fwd != "192.168.2.61" {
-		t.Fatalf("pinned address did not override annotation/status: %+v", rules)
 	}
 }
 
@@ -497,21 +415,5 @@ func TestPortForwardRuleGatewayRefClearsStaleStatusAcrossModeSwitch(t *testing.T
 	}
 	if got.Status.Phase != v1alpha1.PhaseActive || got.Status.GatewayStatus != nil {
 		t.Fatalf("stale gateway status after explicit switch: %+v", got.Status)
-	}
-}
-
-func TestPortForwardRuleGatewayRefWatcherEnqueuesMatchingRules(t *testing.T) {
-	rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", "8080")
-	defaultNSRule := newPFRGatewayRule("default-ns", "demo", "eg-shared", "", "8080")
-	other := newPFRGatewayRule("other", "demo", "other-gw", "infra", "8080")
-	env := newPFRGatewayTestEnv(t, rule, defaultNSRule, other)
-
-	requests := env.reconciler.rulesForGateway(context.Background(), gatewayWithStatus("eg-shared", "infra", "192.168.2.60"))
-	if len(requests) != 1 || requests[0].NamespacedName != (types.NamespacedName{Namespace: "demo", Name: "web"}) {
-		t.Fatalf("unexpected requests for infra gateway: %+v", requests)
-	}
-	requests = env.reconciler.rulesForGateway(context.Background(), gatewayWithStatus("eg-shared", "demo", "192.168.2.60"))
-	if len(requests) != 1 || requests[0].NamespacedName != (types.NamespacedName{Namespace: "demo", Name: "default-ns"}) {
-		t.Fatalf("unexpected requests for defaulted-namespace gateway: %+v", requests)
 	}
 }

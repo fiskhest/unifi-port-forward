@@ -46,6 +46,33 @@ func TestPortForwardRule_ValidateCreate(t *testing.T) {
 			expectError: false,
 		},
 		{
+			name: "valid rule with gateway reference",
+			rule: &PortForwardRule{
+				Spec: PortForwardRuleSpec{
+					ExternalPort:   intstr.FromInt32(8080),
+					Protocol:       "tcp",
+					Priority:       100,
+					ConflictPolicy: "warn",
+					GatewayRef:     &GatewayReference{Name: "eg-shared"},
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "invalid gateway reference",
+			rule: &PortForwardRule{
+				Spec: PortForwardRuleSpec{
+					ExternalPort:   intstr.FromInt32(8080),
+					Protocol:       "tcp",
+					Priority:       100,
+					ConflictPolicy: "warn",
+					GatewayRef:     &GatewayReference{Name: "Bad_Name"},
+				},
+			},
+			expectError: true,
+			errorType:   field.ErrorTypeInvalid,
+		},
+		{
 			name: "invalid external port too low",
 			rule: &PortForwardRule{
 				Spec: PortForwardRuleSpec{
@@ -522,6 +549,53 @@ func TestValidateMutuallyExclusiveFields(t *testing.T) {
 			},
 			expectError: true,
 			errorCount:  1, // required destinationPort
+		},
+		{
+			name: "gateway ref only",
+			rule: &PortForwardRule{
+				Spec: PortForwardRuleSpec{
+					ExternalPort:   intstr.FromInt32(8080),
+					Protocol:       "tcp",
+					Priority:       100,
+					ConflictPolicy: "warn",
+					GatewayRef:     &GatewayReference{Name: "eg-shared"},
+				},
+			},
+			expectError: false,
+		},
+		{
+			name: "both service ref and gateway ref",
+			rule: &PortForwardRule{
+				Spec: PortForwardRuleSpec{
+					ExternalPort:   intstr.FromInt32(8080),
+					Protocol:       "tcp",
+					Priority:       100,
+					ConflictPolicy: "warn",
+					ServiceRef: &ServiceReference{
+						Name: "test-service",
+						Port: "http",
+					},
+					GatewayRef: &GatewayReference{Name: "eg-shared"},
+				},
+			},
+			expectError: true,
+			errorCount:  1,
+		},
+		{
+			name: "both gateway ref and destination IP",
+			rule: &PortForwardRule{
+				Spec: PortForwardRuleSpec{
+					ExternalPort:    intstr.FromInt32(8080),
+					Protocol:        "tcp",
+					Priority:        100,
+					ConflictPolicy:  "warn",
+					GatewayRef:      &GatewayReference{Name: "eg-shared"},
+					DestinationIP:   stringPtr("192.168.1.100"),
+					DestinationPort: portPtr(80),
+				},
+			},
+			expectError: true,
+			errorCount:  1,
 		},
 	}
 

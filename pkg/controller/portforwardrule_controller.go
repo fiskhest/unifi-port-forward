@@ -87,7 +87,6 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		if isGatewayTargetUnavailable(err) {
 			logger.Info("Gateway target unavailable, holding current port forward rule", "error", err.Error())
 			rule.Status.ServiceStatus = nil
-			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, err.Error())
 			r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhasePending, err.Error())
 			return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
 		}
@@ -154,7 +153,7 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 		return fmt.Errorf("invalid externalPort: %w", err)
 	}
 
-	bindings, gatewayStatus, err := r.destinationBindings(ctx, rule, externalPorts)
+	resolved, err := r.destinationBindings(ctx, rule, externalPorts)
 	if err != nil {
 		return fmt.Errorf("failed to get destination: %w", err)
 	}
@@ -164,13 +163,13 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 		srcIP = *rule.Spec.SourceIPRestriction
 	}
 
-	ruleIDs := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
+	ruleIDs := make([]string, 0, len(resolved.bindings))
+	for _, binding := range resolved.bindings {
 		// UniFi keys rules by name, so a rule that splits across protocols has to
 		// put the protocol in the name or its two halves would collide and each
 		// reconcile would rewrite the other.
 		name := fmt.Sprintf("%s/%s:%s", rule.Namespace, rule.Name, externalPorts)
-		if len(bindings) > 1 {
+		if len(resolved.bindings) > 1 {
 			name = fmt.Sprintf("%s/%s", name, binding.Protocol)
 		}
 
@@ -203,9 +202,9 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 			namespace = *rule.Spec.ServiceRef.Namespace
 		}
 
-		internal := make([]string, 0, len(bindings))
-		for _, binding := range bindings {
-			if len(bindings) > 1 {
+		internal := make([]string, 0, len(resolved.bindings))
+		for _, binding := range resolved.bindings {
+			if len(resolved.bindings) > 1 {
 				internal = append(internal, fmt.Sprintf("%s/%s", binding.Ports, binding.Protocol))
 			} else {
 				internal = append(internal, binding.Ports.String())
@@ -215,15 +214,15 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 		rule.Status.ServiceStatus = &v1alpha1.ServiceStatus{
 			Name:           rule.Spec.ServiceRef.Name,
 			Namespace:      namespace,
-			LoadBalancerIP: bindings[0].IP,
-			ServicePort:    int32(bindings[0].Ports.Low()),
+			LoadBalancerIP: resolved.bindings[0].IP,
+			ServicePort:    int32(resolved.bindings[0].Ports.Low()),
 			ServicePorts:   strings.Join(internal, ","),
 		}
 	} else {
 		rule.Status.ServiceStatus = nil
 	}
 	if rule.Spec.GatewayRef != nil {
-		rule.Status.GatewayStatus = gatewayStatus
+		rule.Status.GatewayStatus = resolved.gatewayStatus
 	} else {
 		rule.Status.GatewayStatus = nil
 	}
@@ -339,6 +338,11 @@ type destinationBinding struct {
 	Ports    ports.Spec
 }
 
+type destinationResolution struct {
+	bindings      []destinationBinding
+	gatewayStatus *v1alpha1.GatewayStatus
+}
+
 // destinationBindings resolves a rule into the router rules needed to serve it.
 //
 // Nearly every rule resolves to exactly one binding. The exception is a "both"
@@ -346,62 +350,51 @@ type destinationBinding struct {
 // nodePorts of a port pair independently, so the two protocols land on different
 // internal ports and no single UniFi rule - which carries one fwd_port - can
 // express the pair. Those split into one binding per protocol.
-func (r *PortForwardRuleReconciler) destinationBindings(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec) ([]destinationBinding, *v1alpha1.GatewayStatus, error) {
+func (r *PortForwardRuleReconciler) destinationBindings(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec) (destinationResolution, error) {
 	if rule.Spec.GatewayRef != nil {
-		bindings, status, err := r.getGatewayDestinations(ctx, rule, externalPorts)
-		return bindings, status, err
+		return r.getGatewayDestinations(ctx, rule, externalPorts)
 	}
 	if rule.Spec.ServiceRef == nil {
 		if rule.Spec.DestinationIP == nil || rule.Spec.DestinationPort == nil {
-			return nil, nil, fmt.Errorf("invalid rule: neither serviceRef, gatewayRef nor destinationIP specified")
+			return destinationResolution{}, fmt.Errorf("invalid rule: neither serviceRef, gatewayRef nor destinationIP specified")
 		}
 		destPorts, err := rule.Spec.DestinationPortSpec()
 		if err != nil {
-			return nil, nil, err
+			return destinationResolution{}, err
 		}
-		return []destinationBinding{{
+		return destinationResolution{bindings: []destinationBinding{{
 			Protocol: rule.Spec.Protocol,
 			IP:       *rule.Spec.DestinationIP,
 			Ports:    destPorts,
-		}}, nil, nil
+		}}}, nil
 	}
 	bindings, err := r.getServiceDestinations(ctx, rule, externalPorts)
-	return bindings, nil, err
+	return destinationResolution{bindings: bindings}, err
 }
 
-func (r *PortForwardRuleReconciler) getGatewayDestinations(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec) ([]destinationBinding, *v1alpha1.GatewayStatus, error) {
+func (r *PortForwardRuleReconciler) getGatewayDestinations(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec) (destinationResolution, error) {
 	gateway, dest, err := resolveGatewayRef(ctx, r.Client, rule.Spec.GatewayRef, rule.Namespace)
 	if err != nil {
-		return nil, nil, err
+		return destinationResolution{}, gatewayTargetUnavailable("%w", err)
 	}
 	destPorts, err := resolveGatewayPFPorts(gateway, rule, externalPorts)
 	if err != nil {
-		return nil, nil, gatewayTargetUnavailable("%v", err)
+		return destinationResolution{}, gatewayTargetUnavailable("%w", err)
 	}
-	bindings := []destinationBinding{{
-		Protocol: rule.Spec.Protocol,
-		IP:       dest.IP,
-		Ports:    destPorts,
-	}}
-	return bindings, &v1alpha1.GatewayStatus{
-		Name:             gateway.Name,
-		Namespace:        gateway.Namespace,
-		Address:          dest.IP,
-		DestinationPorts: bindingsPortsStatus(bindings),
-		Message:          dest.Warning,
+	return destinationResolution{
+		bindings: []destinationBinding{{
+			Protocol: rule.Spec.Protocol,
+			IP:       dest.IP,
+			Ports:    destPorts,
+		}},
+		gatewayStatus: &v1alpha1.GatewayStatus{
+			Name:             gateway.Name,
+			Namespace:        gateway.Namespace,
+			Address:          dest.IP,
+			DestinationPorts: destPorts.String(),
+			Message:          dest.Warning,
+		},
 	}, nil
-}
-
-func bindingsPortsStatus(bindings []destinationBinding) string {
-	parts := make([]string, 0, len(bindings))
-	for _, binding := range bindings {
-		if len(bindings) > 1 {
-			parts = append(parts, fmt.Sprintf("%s/%s", binding.Ports, binding.Protocol))
-		} else {
-			parts = append(parts, binding.Ports.String())
-		}
-	}
-	return strings.Join(parts, ",")
 }
 
 // getServiceDestinations gets the destination IP and port(s) from a service
@@ -601,18 +594,14 @@ func (r *PortForwardRuleReconciler) updateRuleStatusWithRetry(ctx context.Contex
 			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, errorMsg)
 		}
 
-		// Update error info if failed or waiting for a target
-		if phase == v1alpha1.PhaseFailed || phase == v1alpha1.PhasePending {
+		// Update error info if failed
+		if phase == v1alpha1.PhaseFailed {
 			var retryCount int
 			if rule.Status.ErrorInfo != nil {
 				retryCount = rule.Status.ErrorInfo.RetryCount + 1
 			}
-			code := "ReconciliationError"
-			if phase == v1alpha1.PhasePending {
-				code = "TargetUnresolved"
-			}
 			rule.Status.ErrorInfo = &v1alpha1.ErrorInfo{
-				Code:            code,
+				Code:            "ReconciliationError",
 				Message:         errorMsg,
 				LastFailureTime: &metav1.Time{Time: time.Now()},
 				RetryCount:      retryCount,
@@ -772,20 +761,5 @@ func (r *PortForwardRuleReconciler) rulesForGateway(ctx context.Context, obj cli
 	if !ok {
 		return nil
 	}
-	var list v1alpha1.PortForwardRuleList
-	if err := r.List(ctx, &list); err != nil {
-		return nil
-	}
-	var requests []reconcile.Request
-	for i := range list.Items {
-		rule := &list.Items[i]
-		ref := rule.Spec.GatewayRef
-		if ref == nil {
-			continue
-		}
-		if matchesGatewayRef(rule.Namespace, ref, gateway) {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
-		}
-	}
-	return requests
+	return matchingGatewayRequests(ctx, r.Client, &v1alpha1.PortForwardRuleList{}, gateway)
 }

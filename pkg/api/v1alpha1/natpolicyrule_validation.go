@@ -29,8 +29,8 @@ func ValidateNATPolicyRule(rule *NATPolicyRule) field.ErrorList {
 	hasDestinationPort := rule.Spec.DestinationPort != nil
 	hasExplicitDestination := hasDestinationIP && hasDestinationPort
 
-	if hasServiceRef && (hasGatewayRef || hasDestinationIP || hasDestinationPort) {
-		allErrs = append(allErrs, field.Forbidden(specPath.Child("serviceRef"), "serviceRef cannot be combined with gatewayRef, destinationIP or destinationPort"))
+	if hasServiceRef && (hasDestinationIP || hasDestinationPort) {
+		allErrs = append(allErrs, field.Forbidden(specPath.Child("serviceRef"), "serviceRef cannot be combined with destinationIP or destinationPort"))
 	}
 	if hasGatewayRef && hasDestinationIP {
 		allErrs = append(allErrs, field.Forbidden(specPath.Child("destinationIP"), "destinationIP cannot be specified when gatewayRef is specified"))

@@ -108,16 +108,6 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	target, err := r.resolveNATTarget(ctx, rule)
 	if err != nil {
-		if isGatewayTargetUnavailable(err) {
-			logger.Info("Gateway target unavailable, holding current NAT policy", "error", err.Error())
-			rule.Status.ServiceStatus = nil
-			if rule.Spec.GatewayRef != nil {
-				rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, err.Error())
-			}
-			r.setCondition(rule, v1alpha1.NATPhasePending, "TargetUnresolved", err.Error(), nil)
-			_ = r.updateStatus(ctx, rule)
-			return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
-		}
 		if isDefinitiveResolutionError(err) {
 			// Desired state no longer names a target: withdraw any live policy.
 			if delErr := r.withdrawOwnedPolicy(ctx, rule); delErr != nil {
@@ -813,22 +803,7 @@ func (r *NATPolicyRuleReconciler) rulesForGateway(ctx context.Context, obj clien
 	if !ok {
 		return nil
 	}
-	var list v1alpha1.NATPolicyRuleList
-	if err := r.List(ctx, &list); err != nil {
-		return nil
-	}
-	var requests []reconcile.Request
-	for i := range list.Items {
-		rule := &list.Items[i]
-		ref := rule.Spec.GatewayRef
-		if ref == nil {
-			continue
-		}
-		if matchesGatewayRef(rule.Namespace, ref, gateway) {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
-		}
-	}
-	return requests
+	return matchingGatewayRequests(ctx, r.Client, &v1alpha1.NATPolicyRuleList{}, gateway)
 }
 
 func (r *NATPolicyRuleReconciler) rulesForService(ctx context.Context, obj client.Object) []reconcile.Request {

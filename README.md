@@ -165,21 +165,28 @@ address resolves in this order: optional `gatewayRef.address` pin, the Gateway's
 `unifi-port-forward.fiskhe.st/dst-ip` annotation, then the first valid IPv4 in
 `Gateway.status.addresses` order. IPv6 and hostname entries are ignored, and
 multiple IPv4 addresses produce a warning in `status.gatewayStatus.message`
-when no rule-level pin is set. With a `NATPolicyRule`, listeners are matched on
-`destinationPort` when set, otherwise on `wanPort`; protocol and port are then
-inferred from those listeners unless explicitly set, and explicit values must
-still be backed by a matching listener. With a `PortForwardRule`, listener-based
-port resolution is 1:1 (each external port forwards to the same Gateway listener
-port), and explicit `destinationPort` mappings must be covered by listeners for
-the requested protocol.
+when no rule-level pin is set. Gateways consumed directly through the
+annotation-based `unifi-port-forward.fiskhe.st/mapping` feature use the same
+resolution without a pin: a valid IPv4 `dst-ip` annotation on the Gateway wins,
+otherwise the first valid IPv4 status address is used. With a `NATPolicyRule`,
+listeners are matched on `destinationPort` when set, otherwise on `wanPort`;
+protocol and port are then inferred from those listeners unless explicitly set,
+and explicit values must still be backed by a matching listener. With a
+`PortForwardRule`, listener-based port resolution is 1:1 (each external port
+forwards to the same Gateway listener port), and explicit `destinationPort`
+mappings must be covered by listeners for the requested protocol.
 
-If the Gateway is missing, cannot be read, or has no usable listener, existing
-router rules are held and the rule reports `Pending` until the Gateway becomes
-resolvable again. `status.gatewayStatus` records the latest resolution attempt:
-previously resolved address/port details are preserved alongside the error
-message while a target is held. This hold behavior applies to `gatewayRef`;
-target disappearance with `serviceRef` keeps its existing behavior (the DNAT
-policy is withdrawn).
+For a `PortForwardRule`, if the Gateway is missing, cannot be read, or has no
+usable listener, existing router rules are held and the rule reports `Pending`
+until the Gateway becomes resolvable again. `status.gatewayStatus` records the
+latest resolution attempt: previously resolved address/port details are
+preserved alongside the error message while a target is held.
+
+For a `NATPolicyRule`, target disappearance is handled like `serviceRef`: if the
+Gateway is missing, has no usable IPv4 address, or has no matching listener, the
+DNAT policy is withdrawn and the rule reports `Pending` until the target resolves
+again, at which point the policy is reapplied. Transient Gateway read errors
+keep the current policy and report `Failed`.
 
 UniFi normally assigns the rule index when `ruleIndex` is omitted. If UniFi
 rejects an omitted index with `duplicate rule_index`, the controller retries

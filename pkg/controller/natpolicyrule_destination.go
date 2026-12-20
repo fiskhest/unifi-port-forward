@@ -16,29 +16,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type natResolutionError struct {
-	definitive bool
-	err        error
-}
-
-func (e *natResolutionError) Error() string { return e.err.Error() }
-func (e *natResolutionError) Unwrap() error { return e.err }
-
-func definitiveResolutionError(format string, args ...any) error {
-	return &natResolutionError{definitive: true, err: fmt.Errorf(format, args...)}
-}
-
-func transientResolutionError(err error) error {
-	return &natResolutionError{definitive: false, err: err}
-}
-
-func isDefinitiveResolutionError(err error) bool {
-	if resErr, ok := err.(*natResolutionError); ok {
-		return resErr.definitive
-	}
-	return false
-}
-
 type resolvedNATTarget struct {
 	IP            string
 	Port          int32
@@ -55,7 +32,7 @@ func (r *NATPolicyRuleReconciler) resolveNATTarget(ctx context.Context, rule *v1
 		}
 		port, protocol, err := resolveGatewayNATTarget(gateway, rule)
 		if err != nil {
-			return resolvedNATTarget{}, gatewayTargetUnavailable("%v", err)
+			return resolvedNATTarget{}, definitiveResolutionError("%w", err)
 		}
 		return resolvedNATTarget{
 			IP:       dest.IP,
@@ -92,16 +69,16 @@ func (r *NATPolicyRuleReconciler) resolveNATTarget(ctx context.Context, rule *v1
 		if apierrors.IsNotFound(err) {
 			return resolvedNATTarget{}, definitiveResolutionError("service %s/%s not found", namespace, rule.Spec.ServiceRef.Name)
 		}
-		return resolvedNATTarget{}, transientResolutionError(fmt.Errorf("reading service %s/%s: %w", namespace, rule.Spec.ServiceRef.Name, err))
+		return resolvedNATTarget{}, fmt.Errorf("reading service %s/%s: %w", namespace, rule.Spec.ServiceRef.Name, err)
 	}
 
 	resolver := destination.Resolver{Client: r.Client}
 	dest, err := resolver.ForService(ctx, &service)
 	if err != nil {
 		if destination.IsClientError(err) {
-			return resolvedNATTarget{}, transientResolutionError(err)
+			return resolvedNATTarget{}, err
 		}
-		return resolvedNATTarget{}, &natResolutionError{definitive: true, err: err}
+		return resolvedNATTarget{}, classifyWrappedError(errDefinitiveResolution, err)
 	}
 	if ip := net.ParseIP(dest.IP); ip == nil || ip.To4() == nil {
 		return resolvedNATTarget{}, definitiveResolutionError("service %s/%s resolved to non-IPv4 address %q", service.Namespace, service.Name, dest.IP)
