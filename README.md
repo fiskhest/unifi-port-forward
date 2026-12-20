@@ -131,6 +131,15 @@ externalPort: "80,443"       # list
 ```
 UniFi accepts at most 15 comma-separated elements per rule. See [examples/crds/portforwardrule-range.yaml](examples/crds/portforwardrule-range.yaml).
 
+Range mappings that preserve an offset are expanded into one router rule per port. Expansion is capped at 256 ports per rule (the same guard applies to Service annotations and Gateway mappings); larger ranges are rejected with an explicit error instead of generating thousands of router changes.
+
+`conflictPolicy` controls how `PortForwardRule` handles a port already claimed by another rule or annotated Service (across all namespaces, since the router site is shared):
+- `warn` (default) records conflicts in `status.conflicts`, emits a `PortConflict` warning event, and refuses to apply the conflicting rule.
+- `error` records conflicts and fails the rule without an event.
+- `ignore` skips conflict pre-checks and lets router reconciliation decide (still refusing to overwrite rules owned by another controller kind).
+
+Annotation-based Gateway mappings (`unifi-port-forward.fiskhe.st/mapping` on a Gateway) apply the requested `Protocol:Port` entries directly and do not require matching `spec.listeners`; use `gatewayRef` rules when listener validation is desired.
+
 ### DNAT policy rules
 
 Standard port forwarding masquerades traffic to an address reached over BGP, so
