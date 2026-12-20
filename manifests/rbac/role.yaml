@@ -47,6 +47,8 @@ rules:
     verbs:
       - get
       - list
+      - patch
+      - update
       - watch
   - apiGroups:
       - gateway.networking.k8s.io
@@ -56,6 +58,12 @@ rules:
       - get
       - list
       - watch
+      - update
+  - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gateways/finalizers
+    verbs:
       - update
   - apiGroups:
       - ""
