@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"unifi-port-forward/pkg/api/v1alpha1"
@@ -31,6 +33,18 @@ func gatewayWithStatus(name, namespace, ip string, listeners ...gatewayv1.Listen
 			Addresses: []gatewayv1.GatewayStatusAddress{{Type: &addrType, Value: ip}},
 		},
 	}
+}
+
+type gatewayReadErrorClient struct {
+	client.Client
+	err error
+}
+
+func (c *gatewayReadErrorClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*gatewayv1.Gateway); ok {
+		return c.err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 func TestResolveGatewayNATTarget(t *testing.T) {

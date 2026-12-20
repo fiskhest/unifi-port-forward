@@ -182,6 +182,56 @@ func TestPortForwardRuleGatewayRefExplicitPortMappingUpdates(t *testing.T) {
 	}
 }
 
+func TestPortForwardRuleGatewayRefDerivedRangeAndList(t *testing.T) {
+	cases := []struct {
+		name      string
+		external  string
+		listeners []gatewayv1.Listener
+		wantPorts string
+	}{
+		{
+			name:     "list",
+			external: "80,443",
+			listeners: []gatewayv1.Listener{
+				testListener("http", 80, gatewayv1.HTTPProtocolType),
+				testListener("https", 443, gatewayv1.HTTPSProtocolType),
+			},
+			wantPorts: "80,443",
+		},
+		{
+			name:     "range",
+			external: "8000-8001",
+			listeners: []gatewayv1.Listener{
+				testListener("a", 8000, gatewayv1.TCPProtocolType),
+				testListener("b", 8001, gatewayv1.TCPProtocolType),
+			},
+			wantPorts: "8000-8001",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60", tc.listeners...)
+			rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", tc.external)
+			env := newPFRGatewayTestEnv(t, rule, gw)
+
+			got, err := env.reconcile(rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.PhaseActive {
+				t.Fatalf("phase = %q: %+v", got.Status.Phase, got.Status.Conditions)
+			}
+			rules := env.router.GetPortForwardRules()
+			if len(rules) != 1 ||
+				rules[0].DstPort != tc.external ||
+				rules[0].FwdPort != tc.wantPorts ||
+				rules[0].Fwd != "192.168.2.60" {
+				t.Fatalf("unexpected derived range/list rule: %+v", rules)
+			}
+		})
+	}
+}
+
 func TestPortForwardRuleGatewayRefHoldsRuleWhenGatewayUnavailable(t *testing.T) {
 	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60",
 		testListener("http", 8080, gatewayv1.HTTPProtocolType))

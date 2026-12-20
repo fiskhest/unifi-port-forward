@@ -288,18 +288,6 @@ func TestNATPolicyRuleGatewayRefClearsStaleStatusAcrossModeSwitch(t *testing.T) 
 	}
 }
 
-type gatewayReadErrorClient struct {
-	client.Client
-	err error
-}
-
-func (c *gatewayReadErrorClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if _, ok := obj.(*gatewayv1.Gateway); ok {
-		return c.err
-	}
-	return c.Client.Get(ctx, key, obj, opts...)
-}
-
 func TestNATPolicyRuleGatewayRefHoldsPolicyOnReadError(t *testing.T) {
 	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
 		testListener("https", 443, gatewayv1.HTTPSProtocolType))
@@ -323,6 +311,65 @@ func TestNATPolicyRuleGatewayRefHoldsPolicyOnReadError(t *testing.T) {
 	}
 	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Address != "192.168.2.50" || !strings.Contains(got.Status.GatewayStatus.Message, "apiserver unavailable") {
 		t.Fatalf("unexpected read error status: %+v", got.Status.GatewayStatus)
+	}
+}
+
+func TestNATPolicyRuleGatewayRefExplicitOverride(t *testing.T) {
+	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
+		testListener("alt", 8443, gatewayv1.TCPProtocolType))
+	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
+	rule.Spec.DestinationPort = int32Ptr(8443)
+	rule.Spec.Protocol = "tcp"
+	env := newNATTestEnv(t, rule, gw)
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive ||
+		got.Status.ResolvedDestinationPort != 8443 ||
+		got.Status.ResolvedProtocol != "tcp" {
+		t.Fatalf("unexpected explicit override result: %+v", got.Status)
+	}
+	policies, _ := env.router.ListNATRules(context.Background())
+	if len(policies) != 1 || policies[0].Port != "8443" || policies[0].DestinationFilter.Port != "443" {
+		t.Fatalf("unexpected router policy: %+v", policies)
+	}
+
+	if err := env.client.Get(context.Background(), client.ObjectKeyFromObject(gw), gw); err != nil {
+		t.Fatal(err)
+	}
+	gw.Spec.Listeners[0].Protocol = gatewayv1.UDPProtocolType
+	if err := env.client.Update(context.Background(), gw); err != nil {
+		t.Fatal(err)
+	}
+	held, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.Status.Phase != v1alpha1.NATPhasePending || env.router.NATRuleCount() != 1 {
+		t.Fatalf("explicit override did not require matching listener: %+v count=%d", held.Status, env.router.NATRuleCount())
+	}
+	if held.Status.GatewayStatus == nil || !strings.Contains(held.Status.GatewayStatus.Message, "listener") {
+		t.Fatalf("missing listener error status: %+v", held.Status.GatewayStatus)
+	}
+}
+
+func TestNATPolicyRuleGatewayRefDefaultsNamespace(t *testing.T) {
+	gw := gatewayWithStatus("eg-shared", "demo", "192.168.2.50",
+		testListener("https", 443, gatewayv1.HTTPSProtocolType))
+	rule := newNATGatewayRule("web", "demo", "eg-shared", "", 443)
+	env := newNATTestEnv(t, rule, gw)
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive || env.router.NATRuleCount() != 1 {
+		t.Fatalf("default namespace resolution failed: %+v count=%d", got.Status, env.router.NATRuleCount())
+	}
+	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Namespace != "demo" || got.Status.GatewayStatus.Address != "192.168.2.50" {
+		t.Fatalf("unexpected gateway status: %+v", got.Status.GatewayStatus)
 	}
 }
 
