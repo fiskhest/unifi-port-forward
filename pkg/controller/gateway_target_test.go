@@ -22,6 +22,17 @@ func testListener(name string, port int32, protocol gatewayv1.ProtocolType) gate
 	return gatewayv1.Listener{Name: gatewayv1.SectionName(name), Port: gatewayv1.PortNumber(port), Protocol: protocol}
 }
 
+func gatewayWithStatus(name, namespace, ip string, listeners ...gatewayv1.Listener) *gatewayv1.Gateway {
+	addrType := gatewayv1.IPAddressType
+	return &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       gatewayv1.GatewaySpec{Listeners: listeners},
+		Status: gatewayv1.GatewayStatus{
+			Addresses: []gatewayv1.GatewayStatusAddress{{Type: &addrType, Value: ip}},
+		},
+	}
+}
+
 func TestResolveGatewayNATTarget(t *testing.T) {
 	gw := testGateway(
 		testListener("http", 80, gatewayv1.HTTPProtocolType),
@@ -172,6 +183,26 @@ func TestResolveGatewayPFPorts(t *testing.T) {
 				DestinationPort: intOrStringPtr(intstr.FromString("8080-8081")),
 			},
 			external: "8443-8444",
+			wantErr:  true,
+		},
+		{
+			name:      "explicit destination list covered by listeners",
+			listeners: []gatewayv1.Listener{testListener("a", 8080, "TCP"), testListener("b", 8443, "TCP")},
+			spec: v1alpha1.PortForwardRuleSpec{
+				Protocol:        "tcp",
+				DestinationPort: intOrStringPtr(intstr.FromString("8080,8443")),
+			},
+			external: "9000,9443",
+			want:     "8080,8443",
+		},
+		{
+			name:      "explicit destination list missing one listener",
+			listeners: []gatewayv1.Listener{testListener("a", 8080, "TCP")},
+			spec: v1alpha1.PortForwardRuleSpec{
+				Protocol:        "tcp",
+				DestinationPort: intOrStringPtr(intstr.FromString("8080,8443")),
+			},
+			external: "9000,9443",
 			wantErr:  true,
 		},
 		{
