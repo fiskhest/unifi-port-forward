@@ -24,16 +24,24 @@ func ValidateNATPolicyRule(rule *NATPolicyRule) field.ErrorList {
 	}
 
 	hasServiceRef := rule.Spec.ServiceRef != nil
+	hasGatewayRef := rule.Spec.GatewayRef != nil
 	hasDestinationIP := rule.Spec.DestinationIP != nil
 	hasDestinationPort := rule.Spec.DestinationPort != nil
+	hasExplicitDestination := hasDestinationIP && hasDestinationPort
 
 	if hasServiceRef && (hasDestinationIP || hasDestinationPort) {
 		allErrs = append(allErrs, field.Forbidden(specPath.Child("serviceRef"), "serviceRef cannot be combined with destinationIP or destinationPort"))
 	}
-	if !hasServiceRef && !hasDestinationIP && !hasDestinationPort {
-		allErrs = append(allErrs, field.Required(specPath, "either serviceRef or both destinationIP and destinationPort must be specified"))
+	if hasGatewayRef && hasDestinationIP {
+		allErrs = append(allErrs, field.Forbidden(specPath.Child("destinationIP"), "destinationIP cannot be specified when gatewayRef is specified"))
 	}
-	if !hasServiceRef && hasDestinationIP != hasDestinationPort {
+	if hasGatewayRef && hasServiceRef {
+		allErrs = append(allErrs, field.Forbidden(specPath.Child("gatewayRef"), "gatewayRef cannot be combined with serviceRef"))
+	}
+	if !hasServiceRef && !hasGatewayRef && !hasExplicitDestination {
+		allErrs = append(allErrs, field.Required(specPath, "either serviceRef, gatewayRef or both destinationIP and destinationPort must be specified"))
+	}
+	if !hasServiceRef && !hasGatewayRef && hasDestinationIP != hasDestinationPort {
 		allErrs = append(allErrs, field.Required(specPath, "destinationIP and destinationPort must be specified together"))
 	}
 
@@ -46,15 +54,19 @@ func ValidateNATPolicyRule(rule *NATPolicyRule) field.ErrorList {
 		}
 	}
 
-	if hasDestinationIP && hasDestinationPort {
+	if hasGatewayRef {
+		allErrs = append(allErrs, validateGatewayReference(rule.Spec.GatewayRef, specPath.Child("gatewayRef"))...)
+	}
+	if hasDestinationPort && (*rule.Spec.DestinationPort < 1 || *rule.Spec.DestinationPort > 65535) {
+		allErrs = append(allErrs, field.Invalid(specPath.Child("destinationPort"), *rule.Spec.DestinationPort, "must be between 1 and 65535"))
+	}
+
+	if !hasServiceRef && !hasGatewayRef && hasExplicitDestination {
 		if rule.Spec.Protocol == "" {
 			allErrs = append(allErrs, field.Required(specPath.Child("protocol"), "protocol is required with an explicit destination"))
 		}
 		if ip := net.ParseIP(*rule.Spec.DestinationIP); ip == nil || ip.To4() == nil {
 			allErrs = append(allErrs, field.Invalid(specPath.Child("destinationIP"), *rule.Spec.DestinationIP, "must be a valid IPv4 address"))
-		}
-		if *rule.Spec.DestinationPort < 1 || *rule.Spec.DestinationPort > 65535 {
-			allErrs = append(allErrs, field.Invalid(specPath.Child("destinationPort"), *rule.Spec.DestinationPort, "must be between 1 and 65535"))
 		}
 	}
 

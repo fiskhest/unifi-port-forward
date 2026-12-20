@@ -1,0 +1,16 @@
+apiVersion: unifi-port-forward.fiskhe.st/v1alpha1
+kind: NATPolicyRule
+metadata:
+  name: eg-shared-https
+  namespace: ingress
+spec:
+  wanInterface: WAN
+  wanPort: 443
+  # gatewayRef resolves the destination address from the Gateway. Protocol and
+  # destinationPort are inferred from a matching Gateway listener unless set.
+  gatewayRef:
+    name: eg-shared
+    namespace: gateway-infra
+    # Optional IPv4 pin overriding Gateway status/annotation:
+    # address: 192.168.2.10
+  description: "Preserve client IP for HTTPS to eg-shared"

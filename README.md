@@ -115,9 +115,9 @@ Optionally, one can install Custom Resource Definition (CRD)
 kubectl apply -f manifests/crd
 ```
 
-There are two types of CRD-based port forward rules, serviceref and standalone.
-Serviceref makes a mapping to a running kubernetes service, while standalone can be used to create port forward for external services.
-With serviceref, both the destination IP and the internal port are resolved from the Service, so `destinationPort` is only used by standalone rules.
+There are three types of CRD-based port forward rules: serviceref, gatewayref and standalone.
+Serviceref makes a mapping to a running kubernetes service, gatewayref resolves the destination IP from a Gateway API `Gateway`, and standalone can be used to create a port forward for external services.
+With serviceref, both the destination IP and the internal port are resolved from the Service, so `destinationPort` is not used alongside `serviceRef`. With gatewayref, `destinationPort` may be set as an explicit internal port mapping, but the ports must still be covered by Gateway listeners for the rule's protocol; without `destinationPort`, the listeners must cover the external ports and protocol.
 ``` bash
 kubectl apply -f examples/crds/portforwardrule-serviceref.yaml
 kubectl apply -f examples/crds/portforwardrule-standalone.yaml
@@ -144,8 +144,13 @@ kubectl apply -f examples/crds/natpolicyrule-serviceref.yaml
 ```
 
 A DNAT rule matches one WAN interface, one WAN port, and one protocol (`tcp`,
-`udp`, or `both`). The target is either a `serviceRef` (LoadBalancer or NodePort,
-resolved like `PortForwardRule`) or an explicit IPv4 address and single port.
+`udp`, or `both`). The target is a `serviceRef` (LoadBalancer or NodePort,
+resolved like `PortForwardRule`), a `gatewayRef` (address from
+`Gateway.status.addresses`, with port/protocol inferred from a matching Gateway
+listener unless set explicitly), or an explicit IPv4 address and single port.
+A `PortForwardRule` with `gatewayRef` resolves the destination only; use
+`NATPolicyRule` to preserve the real client source address.
+
 With a `serviceRef`, set `externalTrafficPolicy: Local` on the target Service to
 preserve the client IP; the default `Cluster` policy makes Kubernetes SNAT the
 source address. `wanInterface` is the exact name of a UniFi WAN network; the
@@ -153,6 +158,35 @@ controller records both its network ID and the name it was bound under. A
 UniFi-side rename follows the bound ID, changing `wanInterface` to another
 existing network rebinds the rule (recreating the router policy), and an
 unknown name leaves the current policy in place and reports the error.
+
+`gatewayRef` is the preferred way to target a Gateway because it does not
+depend on Envoy Gateway's generated Service names or a hardcoded VIP. The
+address resolves in this order: optional `gatewayRef.address` pin, the Gateway's
+`unifi-port-forward.fiskhe.st/dst-ip` annotation, then the first valid IPv4 in
+`Gateway.status.addresses` order. IPv6 and hostname entries are ignored, and
+multiple IPv4 addresses produce a warning in `status.gatewayStatus.message`
+when no rule-level pin is set. Gateways consumed directly through the
+annotation-based `unifi-port-forward.fiskhe.st/mapping` feature use the same
+resolution without a pin: a valid IPv4 `dst-ip` annotation on the Gateway wins,
+otherwise the first valid IPv4 status address is used. With a `NATPolicyRule`,
+listeners are matched on `destinationPort` when set, otherwise on `wanPort`;
+protocol and port are then inferred from those listeners unless explicitly set,
+and explicit values must still be backed by a matching listener. With a
+`PortForwardRule`, listener-based port resolution is 1:1 (each external port
+forwards to the same Gateway listener port), and explicit `destinationPort`
+mappings must be covered by listeners for the requested protocol.
+
+For a `PortForwardRule`, if the Gateway is missing, cannot be read, or has no
+usable listener, existing router rules are held and the rule reports `Pending`
+until the Gateway becomes resolvable again. `status.gatewayStatus` records the
+latest resolution attempt: previously resolved address/port details are
+preserved alongside the error message while a target is held.
+
+For a `NATPolicyRule`, target disappearance is handled like `serviceRef`: if the
+Gateway is missing, has no usable IPv4 address, or has no matching listener, the
+DNAT policy is withdrawn and the rule reports `Pending` until the target resolves
+again, at which point the policy is reapplied. Transient Gateway read errors
+keep the current policy and report `Failed`.
 
 UniFi normally assigns the rule index when `ruleIndex` is omitted. If UniFi
 rejects an omitted index with `duplicate rule_index`, the controller retries

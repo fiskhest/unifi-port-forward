@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"unifi-port-forward/pkg/config"
+	"unifi-port-forward/pkg/destination"
 	"unifi-port-forward/pkg/ports"
 	"unifi-port-forward/pkg/routers"
 
@@ -112,32 +113,15 @@ func hasPortForwardMappingAnnotation(gateway *gatewayv1.Gateway) bool {
 func (r *GatewayReconciler) resolveGatewayAddress(ctx context.Context, gateway *gatewayv1.Gateway) (string, error) {
 	logger := ctrllog.FromContext(ctx)
 
-	if dstIP, ok := gateway.Annotations[DstIPAnnotation]; ok {
-		logger.V(1).Info("Using destination IP from annotation", "dstIP", dstIP)
-		return dstIP, nil
+	dest, err := (&destination.Resolver{}).ForGateway(gateway)
+	if err != nil {
+		return "", err
 	}
-
-	if len(gateway.Status.Addresses) == 0 {
-		return "", fmt.Errorf("no addresses in Gateway status")
+	if dest.Warning != "" {
+		logger.Info(dest.Warning)
 	}
-
-	for _, addr := range gateway.Status.Addresses {
-		if addr.Type != nil && *addr.Type == gatewayv1.IPAddressType {
-			logger.V(1).Info("Resolved IP address from Gateway status",
-				"type", *addr.Type, "value", addr.Value)
-			return addr.Value, nil
-		}
-	}
-
-	for _, addr := range gateway.Status.Addresses {
-		if addr.Type != nil && *addr.Type == gatewayv1.HostnameAddressType {
-			logger.V(1).Info("Using hostname from Gateway status (requires DNS resolution)",
-				"type", *addr.Type, "value", addr.Value)
-			return addr.Value, nil
-		}
-	}
-
-	return "", fmt.Errorf("no IPAddress type found in Gateway status")
+	logger.V(1).Info("Resolved Gateway address", "source", dest.Source, "ip", dest.IP)
+	return dest.IP, nil
 }
 
 type portMapping struct {

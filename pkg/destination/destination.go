@@ -1,5 +1,5 @@
 // Package destination resolves the address a router rule should forward to for
-// a given Service.
+// a Service or Gateway API Gateway.
 //
 // Which address is correct depends on how the Service is exposed:
 //
@@ -35,9 +35,11 @@ const (
 	SourceExternalIP   Source = "externalIP"
 	SourceLoadBalancer Source = "loadBalancer"
 	SourceNode         Source = "node"
+	SourceGateway      Source = "gateway"
+	SourceGatewayPin   Source = "gatewayRef"
 )
 
-// Destination is the resolved forwarding target for a Service.
+// Destination is the resolved forwarding target for a Service or Gateway.
 type Destination struct {
 	// IP is the address router rules forward to.
 	IP string
@@ -47,6 +49,10 @@ type Destination struct {
 
 	// NodeName is the node IP was taken from, when Source is SourceNode.
 	NodeName string
+
+	// Warning records a non-fatal resolution ambiguity, such as multiple IPv4
+	// addresses being present on a Gateway.
+	Warning string
 }
 
 // Resolver resolves Service addresses. Client may be nil, in which case node

@@ -16,37 +16,38 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type natResolutionError struct {
-	definitive bool
-	err        error
-}
-
-func (e *natResolutionError) Error() string { return e.err.Error() }
-func (e *natResolutionError) Unwrap() error { return e.err }
-
-func definitiveResolutionError(format string, args ...any) error {
-	return &natResolutionError{definitive: true, err: fmt.Errorf(format, args...)}
-}
-
-func transientResolutionError(err error) error {
-	return &natResolutionError{definitive: false, err: err}
-}
-
-func isDefinitiveResolutionError(err error) bool {
-	if resErr, ok := err.(*natResolutionError); ok {
-		return resErr.definitive
-	}
-	return false
-}
-
 type resolvedNATTarget struct {
 	IP            string
 	Port          int32
 	Protocol      string
 	ServiceStatus *v1alpha1.ServiceStatus
+	GatewayStatus *v1alpha1.GatewayStatus
 }
 
 func (r *NATPolicyRuleReconciler) resolveNATTarget(ctx context.Context, rule *v1alpha1.NATPolicyRule) (resolvedNATTarget, error) {
+	if rule.Spec.GatewayRef != nil {
+		gateway, dest, err := resolveGatewayRef(ctx, r.Client, rule.Spec.GatewayRef, rule.Namespace)
+		if err != nil {
+			return resolvedNATTarget{}, err
+		}
+		port, protocol, err := resolveGatewayNATTarget(gateway, rule)
+		if err != nil {
+			return resolvedNATTarget{}, definitiveResolutionError("%w", err)
+		}
+		return resolvedNATTarget{
+			IP:       dest.IP,
+			Port:     port,
+			Protocol: protocol,
+			GatewayStatus: &v1alpha1.GatewayStatus{
+				Name:             gateway.Name,
+				Namespace:        gateway.Namespace,
+				Address:          dest.IP,
+				DestinationPorts: strconv.Itoa(int(port)),
+				Message:          dest.Warning,
+			},
+		}, nil
+	}
+
 	if rule.Spec.ServiceRef == nil {
 		if rule.Spec.DestinationIP == nil || rule.Spec.DestinationPort == nil || rule.Spec.Protocol == "" {
 			return resolvedNATTarget{}, definitiveResolutionError("explicit destination requires destinationIP, destinationPort and protocol")
@@ -68,16 +69,16 @@ func (r *NATPolicyRuleReconciler) resolveNATTarget(ctx context.Context, rule *v1
 		if apierrors.IsNotFound(err) {
 			return resolvedNATTarget{}, definitiveResolutionError("service %s/%s not found", namespace, rule.Spec.ServiceRef.Name)
 		}
-		return resolvedNATTarget{}, transientResolutionError(fmt.Errorf("reading service %s/%s: %w", namespace, rule.Spec.ServiceRef.Name, err))
+		return resolvedNATTarget{}, fmt.Errorf("reading service %s/%s: %w", namespace, rule.Spec.ServiceRef.Name, err)
 	}
 
 	resolver := destination.Resolver{Client: r.Client}
 	dest, err := resolver.ForService(ctx, &service)
 	if err != nil {
 		if destination.IsClientError(err) {
-			return resolvedNATTarget{}, transientResolutionError(err)
+			return resolvedNATTarget{}, err
 		}
-		return resolvedNATTarget{}, &natResolutionError{definitive: true, err: err}
+		return resolvedNATTarget{}, classifyWrappedError(errDefinitiveResolution, err)
 	}
 	if ip := net.ParseIP(dest.IP); ip == nil || ip.To4() == nil {
 		return resolvedNATTarget{}, definitiveResolutionError("service %s/%s resolved to non-IPv4 address %q", service.Namespace, service.Name, dest.IP)

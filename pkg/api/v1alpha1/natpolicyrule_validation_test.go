@@ -63,6 +63,39 @@ func TestValidateNATPolicyRule(t *testing.T) {
 		})
 	}
 
+	gatewayRule := func() *NATPolicyRule {
+		r := validNATRule()
+		r.Spec.DestinationIP, r.Spec.DestinationPort = nil, nil
+		r.Spec.Protocol = ""
+		ns, address := "infra", "192.168.1.70"
+		r.Spec.GatewayRef = &GatewayReference{Name: "eg-shared", Namespace: &ns, Address: address}
+		return r
+	}
+	validGatewayCases := []struct {
+		name string
+		rule *NATPolicyRule
+	}{
+		{"gateway ref", gatewayRule()},
+		{"gateway ref with destination port", func() *NATPolicyRule {
+			r := gatewayRule()
+			port := int32(8080)
+			r.Spec.DestinationPort = &port
+			return r
+		}()},
+		{"gateway ref with protocol", func() *NATPolicyRule {
+			r := gatewayRule()
+			r.Spec.Protocol = "tcp"
+			return r
+		}()},
+	}
+	for _, tc := range validGatewayCases {
+		t.Run("valid "+tc.name, func(t *testing.T) {
+			if errs := ValidateNATPolicyRule(tc.rule); len(errs) != 0 {
+				t.Fatalf("valid rule rejected: %v", errs)
+			}
+		})
+	}
+
 	cases := []struct {
 		name string
 		edit func(*NATPolicyRule)
@@ -108,13 +141,30 @@ func TestValidateNATPolicyRule(t *testing.T) {
 			r.Spec.ServiceRef = &ServiceReference{Name: "svc", Port: "65536"}
 		}},
 		{"negative index", func(r *NATPolicyRule) { v := int32(-1); r.Spec.RuleIndex = &v }},
+		{"gateway and service", func(r *NATPolicyRule) {
+			*r = *gatewayRule()
+			r.Spec.ServiceRef = &ServiceReference{Name: "web", Port: "http"}
+		}},
+		{"gateway and destination IP", func(r *NATPolicyRule) {
+			*r = *gatewayRule()
+			ip := "192.168.1.50"
+			r.Spec.DestinationIP = &ip
+		}},
+	}
+	wantErrorCounts := map[string]int{
+		"gateway and service":        1,
+		"gateway and destination IP": 1,
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := validNATRule()
 			tc.edit(r)
-			if errs := ValidateNATPolicyRule(r); len(errs) == 0 {
+			errs := ValidateNATPolicyRule(r)
+			if len(errs) == 0 {
 				t.Fatal("expected validation error")
+			}
+			if want := wantErrorCounts[tc.name]; want > 0 && len(errs) != want {
+				t.Fatalf("got %d validation errors, want %d: %v", len(errs), want, errs)
 			}
 		})
 	}

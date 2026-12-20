@@ -1,8 +1,35 @@
 package controller
 
 import (
+	"context"
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"unifi-port-forward/pkg/destination"
 )
+
+func TestGatewayReconcilerResolveGatewayAddressUsesSharedResolver(t *testing.T) {
+	ipType := gatewayv1.IPAddressType
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "gw",
+			Namespace:   "infra",
+			Annotations: map[string]string{destination.IPAnnotation: "10.0.0.9"},
+		},
+		Status: gatewayv1.GatewayStatus{
+			Addresses: []gatewayv1.GatewayStatusAddress{{Type: &ipType, Value: "192.168.1.50"}},
+		},
+	}
+	got, err := (&GatewayReconciler{}).resolveGatewayAddress(context.Background(), gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "10.0.0.9" {
+		t.Fatalf("got %q, want annotation address 10.0.0.9", got)
+	}
+}
 
 func TestParseGatewayMappingAnnotation(t *testing.T) {
 	tests := []struct {

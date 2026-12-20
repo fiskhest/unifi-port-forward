@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 const natFinalizer = "unifi-port-forward.fiskhe.st/nat-policy-protection"
@@ -189,6 +190,7 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	rule.Status.ResolvedDestinationPort = target.Port
 	rule.Status.ResolvedProtocol = target.Protocol
 	rule.Status.ServiceStatus = target.ServiceStatus
+	rule.Status.GatewayStatus = target.GatewayStatus
 	now := metav1.Now()
 	rule.Status.LastAppliedTime = &now
 	r.setCondition(rule, v1alpha1.NATPhaseActive, "PolicyApplied", "DNAT policy applied to router", nil)
@@ -378,6 +380,7 @@ func clearAppliedNATStatus(rule *v1alpha1.NATPolicyRule) {
 	rule.Status.ResolvedDestinationPort = 0
 	rule.Status.ResolvedProtocol = ""
 	rule.Status.ServiceStatus = nil
+	rule.Status.GatewayStatus = nil
 }
 
 func (r *NATPolicyRuleReconciler) resolveWANInterface(ctx context.Context, rule *v1alpha1.NATPolicyRule) (interfaceID, warning string, err error) {
@@ -791,7 +794,16 @@ func (r *NATPolicyRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NATPolicyRule{}).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.rulesForService)).
+		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.rulesForGateway)).
 		Complete(r)
+}
+
+func (r *NATPolicyRuleReconciler) rulesForGateway(ctx context.Context, obj client.Object) []reconcile.Request {
+	gateway, ok := obj.(*gatewayv1.Gateway)
+	if !ok {
+		return nil
+	}
+	return matchingGatewayRequests(ctx, r.Client, &v1alpha1.NATPolicyRuleList{}, gateway)
 }
 
 func (r *NATPolicyRuleReconciler) rulesForService(ctx context.Context, obj client.Object) []reconcile.Request {

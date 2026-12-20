@@ -16,13 +16,20 @@ type NATPolicyRuleSpec struct {
 	WANPort int32 `json:"wanPort"`
 
 	// Protocol is tcp, udp or both. Explicit destinations require it.
-	// With serviceRef it may be inferred from the selected Service port.
+	// With serviceRef or gatewayRef it may be inferred from the selected
+	// Service port or Gateway listener.
 	// +kubebuilder:validation:Enum=tcp;udp;both
 	Protocol string `json:"protocol,omitempty"`
 
 	// ServiceRef resolves both destination address and port.
-	// Mutually exclusive with DestinationIP and DestinationPort.
+	// Mutually exclusive with GatewayRef, DestinationIP and DestinationPort.
 	ServiceRef *ServiceReference `json:"serviceRef,omitempty"`
+
+	// GatewayRef resolves the destination address from a Gateway API Gateway.
+	// DestinationPort and Protocol may be derived from the matching Gateway
+	// listener or given explicitly. Mutually exclusive with ServiceRef and
+	// DestinationIP.
+	GatewayRef *GatewayReference `json:"gatewayRef,omitempty"`
 
 	// DestinationIP is the IPv4 destination address.
 	// +kubebuilder:validation:Format=ipv4
@@ -100,6 +107,9 @@ type NATPolicyRuleStatus struct {
 
 	// ServiceStatus contains Service resolution details when serviceRef is used.
 	ServiceStatus *ServiceStatus `json:"serviceStatus,omitempty"`
+
+	// GatewayStatus contains Gateway resolution details when gatewayRef is used.
+	GatewayStatus *GatewayStatus `json:"gatewayStatus,omitempty"`
 
 	// Conditions represent the latest available observations of the rule's state.
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
