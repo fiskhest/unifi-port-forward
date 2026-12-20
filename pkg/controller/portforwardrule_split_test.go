@@ -165,7 +165,7 @@ func TestReconcileSplitsBothIntoTwoRouterRules(t *testing.T) {
 		byProtocol[pf.Proto] = pf.FwdPort
 		// Both halves share an external port, so the name has to carry the
 		// protocol or the second would overwrite the first on the router.
-		want := "default/game-rule:27777/" + pf.Proto
+		want := "portforwardrule/default/game-rule:27777/" + pf.Proto
 		if pf.Name != want {
 			t.Errorf("router rule name = %q, want %q", pf.Name, want)
 		}
@@ -181,7 +181,7 @@ func TestReconcileSplitsBothIntoTwoRouterRules(t *testing.T) {
 		t.Errorf("udp rule FwdPort = %q, want 31001", byProtocol[protocolUDP])
 	}
 
-	if rule.Status.RouterRuleID != "default/game-rule:27777/tcp,default/game-rule:27777/udp" {
+	if rule.Status.RouterRuleID != "portforwardrule/default/game-rule:27777/tcp,portforwardrule/default/game-rule:27777/udp" {
 		t.Errorf("status RouterRuleID = %q, want both rule IDs", rule.Status.RouterRuleID)
 	}
 	if rule.Status.ServiceStatus == nil {
@@ -232,5 +232,44 @@ func TestDeleteRouterRuleLeavesRulesItDoesNotOwn(t *testing.T) {
 
 	if remaining := mockRouter.GetPortForwardRules(); len(remaining) != 2 {
 		t.Errorf("expected the original 2 rules untouched, got %d: %+v", len(remaining), remaining)
+	}
+}
+
+func TestReconcileStandaloneBothRuleUsesTCPUDProtocol(t *testing.T) {
+	reconciler, mockRouter := newRuleReconciler(t)
+	dest := "192.168.1.50"
+	destPort := intstr.FromInt32(39104)
+
+	rule := &v1alpha1.PortForwardRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "both-rule", Namespace: "default"},
+		Spec: v1alpha1.PortForwardRuleSpec{
+			ExternalPort:    intstr.FromInt32(39103),
+			Protocol:        protocolBoth,
+			DestinationIP:   &dest,
+			DestinationPort: &destPort,
+			Interface:       "wan",
+			Enabled:         true,
+		},
+	}
+
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("reconcilePortForwardRule returned error: %v", err)
+	}
+	created := mockRouter.GetPortForwardRules()
+	if len(created) != 1 {
+		t.Fatalf("expected 1 both rule, got %d: %+v", len(created), created)
+	}
+	if created[0].Proto != routerProtocolBoth {
+		t.Errorf("router Proto = %q, want %q", created[0].Proto, routerProtocolBoth)
+	}
+	if created[0].DstPort != "39103" || created[0].FwdPort != "39104" {
+		t.Errorf("router ports = %s -> %s, want 39103 -> 39104", created[0].DstPort, created[0].FwdPort)
+	}
+
+	if err := reconciler.deleteRouterRuleByID(context.Background(), rule); err != nil {
+		t.Fatalf("deleteRouterRuleByID returned error: %v", err)
+	}
+	if remaining := mockRouter.GetPortForwardRules(); len(remaining) != 0 {
+		t.Fatalf("both rule was not deleted: %+v", remaining)
 	}
 }

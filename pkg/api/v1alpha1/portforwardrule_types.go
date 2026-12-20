@@ -50,7 +50,7 @@ type PortForwardRuleSpec struct {
 
 	// Enabled controls whether this rule is active
 	// +kubebuilder:default=true
-	Enabled bool `json:"enabled,omitempty"`
+	Enabled bool `json:"enabled"`
 
 	// Description provides a human-readable description
 	// +kubebuilder:validation:MaxLength=256
@@ -70,7 +70,10 @@ type PortForwardRuleSpec struct {
 	// +kubebuilder:default=100
 	Priority int `json:"priority,omitempty"`
 
-	// ConflictPolicy determines how to handle port conflicts
+	// ConflictPolicy determines how to handle port conflicts.
+	// warn records conflicts, emits a warning event and refuses to apply;
+	// error records conflicts and fails without an event;
+	// ignore skips the pre-check and lets router reconciliation decide.
 	// +kubebuilder:validation:Enum=warn;error;ignore
 	// +kubebuilder:default=warn
 	ConflictPolicy string `json:"conflictPolicy,omitempty"`

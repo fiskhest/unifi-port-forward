@@ -10,12 +10,10 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	client "sigs.k8s.io/controller-runtime/pkg/client"
-	"unifi-port-forward/pkg/config"
 )
 
 // FakeKubernetesClient simulates Kubernetes operations for testing
@@ -212,61 +210,6 @@ func (f *FakeSubResourceClient) Update(ctx context.Context, obj client.Object, o
 func (f *FakeSubResourceClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 	// For now, just call Patch on main client
 	return f.client.Patch(ctx, obj, patch)
-}
-
-// TestPort represents a port configuration for testing
-type TestPort struct {
-	Name     string
-	Port     int32
-	Protocol v1.Protocol
-}
-
-// CreateTestMultiPortService creates a test LoadBalancer service with multiple ports
-func CreateTestMultiPortService(name, namespace string, ports []TestPort, ip string, annotation string) *v1.Service {
-	annotations := make(map[string]string)
-	if annotation != "" {
-		annotations[config.FilterAnnotation] = annotation
-	}
-
-	var servicePorts []v1.ServicePort
-	for _, port := range ports {
-		servicePorts = append(servicePorts, v1.ServicePort{
-			Name:     port.Name,
-			Port:     port.Port,
-			Protocol: port.Protocol,
-		})
-	}
-
-	service := &v1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        name,
-			Namespace:   namespace,
-			Annotations: annotations,
-		},
-		Spec: v1.ServiceSpec{
-			Type:  v1.ServiceTypeLoadBalancer,
-			Ports: servicePorts,
-		},
-		Status: v1.ServiceStatus{
-			LoadBalancer: v1.LoadBalancerStatus{
-				Ingress: []v1.LoadBalancerIngress{
-					{
-						IP:       ip,
-						Hostname: fmt.Sprintf("%s.%s.svc.cluster.local", name, namespace),
-					},
-				},
-			},
-		},
-	}
-
-	return service
-}
-
-// CreateTestServiceWithInvalidAnnotation creates a service with invalid annotation
-func CreateTestServiceWithInvalidAnnotation(name, namespace string, ip string, invalidAnnotation string) *v1.Service {
-	return CreateTestMultiPortService(name, namespace, []TestPort{
-		{Name: "http", Port: 80, Protocol: v1.ProtocolTCP},
-	}, ip, invalidAnnotation)
 }
 
 // Additional interface methods (minimal implementations)

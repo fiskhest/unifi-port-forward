@@ -38,9 +38,7 @@ func TestDriftDetector_AnalyzeAllServicesDrift(t *testing.T) {
 	}
 
 	// Create drift detector
-	detector := &DriftDetector{
-		Router: nil,
-	}
+	detector := &DriftDetector{}
 
 	// Test analysis
 	analyses, err := detector.AnalyzeAllServicesDrift(context.Background(), services, routerRules)
@@ -93,9 +91,7 @@ func TestDriftDetector_AggressiveOwnership(t *testing.T) {
 	}
 
 	// Create drift detector
-	detector := &DriftDetector{
-		Router: nil,
-	}
+	detector := &DriftDetector{}
 
 	// Test analysis
 	analyses, err := detector.AnalyzeAllServicesDrift(context.Background(), services, routerRules)
@@ -154,9 +150,7 @@ func TestDriftDetector_FwdPortChangeDetection(t *testing.T) {
 	}
 
 	// Create drift detector
-	detector := &DriftDetector{
-		Router: nil,
-	}
+	detector := &DriftDetector{}
 
 	// Test analysis
 	analyses, err := detector.AnalyzeAllServicesDrift(context.Background(), services, routerRules)
@@ -246,46 +240,7 @@ func TestDriftDetector_MixedScenarios(t *testing.T) {
 			expectedDrift: map[string]bool{"default/test1": true},
 		},
 		{
-			name: "no router rules scenario",
-			services: []*corev1.Service{
-				createTestServiceWithLB("default", "test1", map[string]string{
-					"unifi-port-forward.fiskhe.st/mapping": "8080:http",
-				}, "192.168.1.100"),
-			},
-			routerRules: []*unifi.PortForward{
-				// No rules on router
-			},
-			expectedDrift: map[string]bool{"default/test1": true},
-		},
-		{
-			name: "extra rule scenario - identical duplicate",
-			services: []*corev1.Service{
-				createTestServiceWithLB("default", "test1", map[string]string{
-					"unifi-port-forward.fiskhe.st/mapping": "8080:http",
-				}, "192.168.1.100"),
-			},
-			routerRules: []*unifi.PortForward{
-				{
-					Name:    "default/test1:http",
-					DstPort: "8080",
-					FwdPort: "80",
-					Fwd:     "192.168.1.100",
-					Proto:   "tcp",
-					Enabled: true,
-				},
-				{
-					Name:    "default/test1:extra",
-					DstPort: "9090",
-					FwdPort: "9090",
-					Fwd:     "192.168.1.100",
-					Proto:   "tcp",
-					Enabled: true,
-				},
-			},
-			expectedDrift: map[string]bool{"default/test1": true},
-		},
-		{
-			name: "correct port mapping scenario",
+			name: "wrong destination port scenario",
 			services: []*corev1.Service{
 				createTestServiceWithLB("default", "test1", map[string]string{
 					"unifi-port-forward.fiskhe.st/mapping": "8080:80",
@@ -338,9 +293,7 @@ func TestDriftDetector_MixedScenarios(t *testing.T) {
 			defer env.Cleanup()
 
 			// Create drift detector
-			detector := &DriftDetector{
-				Router: nil,
-			}
+			detector := &DriftDetector{}
 
 			// Test analysis
 			analyses, err := detector.AnalyzeAllServicesDrift(context.Background(), tt.services, tt.routerRules)
@@ -460,5 +413,46 @@ func createTestServiceWithLB(namespace, name string, annotations map[string]stri
 				},
 			},
 		},
+	}
+}
+
+func TestDriftDetector_DetectsSourceRestrictionDrift(t *testing.T) {
+	service := createTestServiceWithLB("default", "source-drift", map[string]string{
+		"unifi-port-forward.fiskhe.st/mapping": "8080:http",
+	}, "192.168.1.100")
+	routerRules := []*unifi.PortForward{{
+		ID:                 "rule-1",
+		Name:               "default/source-drift:http",
+		DstPort:            "8080",
+		FwdPort:            "8080",
+		Fwd:                "192.168.1.100",
+		Proto:              "tcp",
+		Enabled:            true,
+		Src:                "192.168.1.50",
+		SrcLimitingEnabled: true,
+		SrcLimitingType:    "ip",
+	}}
+	analysis, err := (&DriftDetector{}).analyzeServiceDrift(context.Background(), service, routerRules)
+	if err != nil {
+		t.Fatalf("analyzeServiceDrift: %v", err)
+	}
+	if !analysis.HasDrift || len(analysis.WrongRules) != 1 || analysis.WrongRules[0].MismatchType != "source" {
+		t.Fatalf("expected source drift, got %+v", analysis)
+	}
+}
+
+func TestAnalyzeAllServicesDriftSkipsBrokenService(t *testing.T) {
+	broken := createTestServiceWithLB("default", "broken", map[string]string{
+		"unifi-port-forward.fiskhe.st/mapping": "not-a-port:http",
+	}, "192.168.1.100")
+	good := createTestServiceWithLB("default", "good", map[string]string{
+		"unifi-port-forward.fiskhe.st/mapping": "8080:http",
+	}, "192.168.1.100")
+	analyses, err := (&DriftDetector{}).AnalyzeAllServicesDrift(context.Background(), []*corev1.Service{broken, good}, nil)
+	if err != nil {
+		t.Fatalf("analysis should skip broken service: %v", err)
+	}
+	if len(analyses) != 1 || analyses[0].ServiceName != "default/good" || !analyses[0].HasDrift {
+		t.Fatalf("unexpected analyses: %+v", analyses)
 	}
 }

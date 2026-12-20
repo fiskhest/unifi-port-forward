@@ -2,6 +2,8 @@ package v1alpha1
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -441,30 +443,23 @@ func TestContains(t *testing.T) {
 	}
 }
 
-func TestParseServiceAnnotation(t *testing.T) {
+func TestPortProtocolOverlaps(t *testing.T) {
 	tests := []struct {
-		annotation    string
-		expectedPort  int
-		expectedProto string
+		a, b string
+		want bool
 	}{
-		{"80:tcp", 80, "tcp"},
-		{"8080:udp", 8080, "udp"},
-		{"443:tcp", 443, "tcp"},
-		{"80", 80, "tcp"},     // default protocol
-		{"8080", 8080, "tcp"}, // default protocol
-		{"invalid", 0, ""},    // invalid format
+		{"tcp", "tcp", true},
+		{"TCP", "tcp", true},
+		{"tcp", "udp", false},
+		{"both", "udp", true},
+		{"tcp", "both", true},
+		{"", "tcp", true},
+		{"both", "both", true},
 	}
-
 	for _, tt := range tests {
-		t.Run(tt.annotation, func(t *testing.T) {
-			port, proto := parseServiceAnnotation(tt.annotation)
-			if port != tt.expectedPort {
-				t.Errorf("parseServiceAnnotation(%q) port = %d; expected %d", tt.annotation, port, tt.expectedPort)
-			}
-			if proto != tt.expectedProto {
-				t.Errorf("parseServiceAnnotation(%q) proto = %q; expected %q", tt.annotation, proto, tt.expectedProto)
-			}
-		})
+		if got := portProtocolOverlaps(tt.a, tt.b); got != tt.want {
+			t.Errorf("portProtocolOverlaps(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
 	}
 }
 
@@ -681,4 +676,16 @@ func stringPtr(s string) *string {
 func portPtr(port int) *intstr.IntOrString {
 	value := intstr.FromInt32(int32(port))
 	return &value
+}
+
+func TestPortForwardRuleEnabledFalseSerializes(t *testing.T) {
+	rule := &PortForwardRule{}
+	rule.Spec.Enabled = false
+	encoded, err := json.Marshal(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"enabled":false`) {
+		t.Fatalf("enabled=false omitted from JSON; CRD default would flip it back to true: %s", encoded)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -37,10 +38,11 @@ const natFinalizer = "unifi-port-forward.fiskhe.st/nat-policy-protection"
 // NATPolicyRuleReconciler reconciles NATPolicyRule resources.
 type NATPolicyRuleReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Router   routers.NATRouter
-	Config   *config.Config
-	Recorder record.EventRecorder
+	Scheme          *runtime.Scheme
+	Router          routers.NATRouter
+	Config          *config.Config
+	Recorder        record.EventRecorder
+	RouterMutations *RouterMutationLock
 }
 
 type natApplyAction int
@@ -70,8 +72,6 @@ func (e *natConflictError) Error() string {
 
 // Reconcile applies one NATPolicyRule to the router.
 func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	unlock := lockRouterMutations()
-	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("natpolicyrule", req.NamespacedName)
 
 	rule := &v1alpha1.NATPolicyRule{}
@@ -99,11 +99,12 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return r.handleDeletion(ctx, rule)
 	}
 
+	previousStatus := *rule.Status.DeepCopy()
+	clearInactiveNATDestinationStatus(rule)
+
 	if errs := v1alpha1.ValidateNATPolicyRule(rule); len(errs) > 0 {
 		msg := fmt.Sprintf("validation failed: %v", errs)
-		r.setCondition(rule, v1alpha1.NATPhaseFailed, "ValidationFailed", msg, nil)
-		_ = r.updateStatus(ctx, rule)
-		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+		return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "ValidationFailed", msg, nil, &previousStatus, 5*time.Minute)
 	}
 
 	target, err := r.resolveNATTarget(ctx, rule)
@@ -112,41 +113,29 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			// Desired state no longer names a target: withdraw any live policy.
 			if delErr := r.withdrawOwnedPolicy(ctx, rule); delErr != nil {
 				logger.Error(delErr, "Failed to withdraw NAT policy after target disappeared")
-				r.setCondition(rule, v1alpha1.NATPhaseFailed, "WithdrawFailed", delErr.Error(), nil)
-				_ = r.updateStatus(ctx, rule)
-				return ctrl.Result{RequeueAfter: time.Minute}, nil
+				return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "WithdrawFailed", delErr.Error(), nil, &previousStatus, time.Minute)
 			}
-			r.setCondition(rule, v1alpha1.NATPhasePending, "TargetUnresolved", err.Error(), nil)
-			_ = r.updateStatus(ctx, rule)
-			return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+			return r.updateStatusResult(ctx, rule, v1alpha1.NATPhasePending, "TargetUnresolved", err.Error(), nil, &previousStatus, 5*time.Minute)
 		}
 
 		logger.Error(err, "Transient failure resolving NAT target")
-		r.setCondition(rule, v1alpha1.NATPhaseFailed, "TargetResolutionError", err.Error(), nil)
-		_ = r.updateStatus(ctx, rule)
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "TargetResolutionError", err.Error(), nil, &previousStatus, time.Minute)
 	}
 
 	interfaceID, interfaceWarning, err := r.resolveWANInterface(ctx, rule)
 	if err != nil {
 		logger.Error(err, "Failed to resolve WAN interface")
-		r.setCondition(rule, v1alpha1.NATPhaseFailed, "InterfaceUnresolved", err.Error(), nil)
-		_ = r.updateStatus(ctx, rule)
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "InterfaceUnresolved", err.Error(), nil, &previousStatus, time.Minute)
 	}
 
 	unifiProtocol, err := natpolicy.UniFiProtocol(target.Protocol)
 	if err != nil {
-		r.setCondition(rule, v1alpha1.NATPhaseFailed, "ValidationFailed", err.Error(), nil)
-		_ = r.updateStatus(ctx, rule)
-		return ctrl.Result{}, nil
+		return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "ValidationFailed", err.Error(), nil, &previousStatus, 0)
 	}
 
 	description, err := natpolicy.GenerateDescription(rule.Spec.Description, rule.Namespace, rule.Name)
 	if err != nil {
-		r.setCondition(rule, v1alpha1.NATPhaseFailed, "ValidationFailed", err.Error(), nil)
-		_ = r.updateStatus(ctx, rule)
-		return ctrl.Result{}, nil
+		return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "ValidationFailed", err.Error(), nil, &previousStatus, 0)
 	}
 
 	desired := &routers.NATPolicy{
@@ -175,13 +164,15 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			if changed && r.Recorder != nil {
 				r.Recorder.Event(rule, corev1.EventTypeWarning, "Conflict", applyErr.Error())
 			}
-			_ = r.updateStatus(ctx, rule)
+			if !reflect.DeepEqual(previousStatus, rule.Status) {
+				if err := r.updateStatus(ctx, rule); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 		logger.Error(applyErr, "Failed to apply NAT policy")
-		r.setCondition(rule, v1alpha1.NATPhaseFailed, "RouterError", applyErr.Error(), nil)
-		_ = r.updateStatus(ctx, rule)
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		return r.updateStatusResult(ctx, rule, v1alpha1.NATPhaseFailed, "RouterError", applyErr.Error(), nil, &previousStatus, time.Minute)
 	}
 
 	rule.Status.ResolvedWANInterfaceID = interfaceID
@@ -191,8 +182,10 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	rule.Status.ResolvedProtocol = target.Protocol
 	rule.Status.ServiceStatus = target.ServiceStatus
 	rule.Status.GatewayStatus = target.GatewayStatus
-	now := metav1.Now()
-	rule.Status.LastAppliedTime = &now
+	if action != natApplyUnchanged || rule.Status.LastAppliedTime == nil {
+		now := metav1.Now()
+		rule.Status.LastAppliedTime = &now
+	}
 	r.setCondition(rule, v1alpha1.NATPhaseActive, "PolicyApplied", "DNAT policy applied to router", nil)
 	if interfaceWarning != "" {
 		meta.SetStatusCondition(&rule.Status.Conditions, metav1.Condition{
@@ -205,9 +198,11 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	} else {
 		meta.RemoveStatusCondition(&rule.Status.Conditions, "InterfaceNameChanged")
 	}
-	if err := r.updateStatus(ctx, rule); err != nil {
-		logger.Error(err, "Failed to update NAT policy status")
-		return ctrl.Result{}, err
+	if !reflect.DeepEqual(previousStatus, rule.Status) {
+		if err := r.updateStatus(ctx, rule); err != nil {
+			logger.Error(err, "Failed to update NAT policy status")
+			return ctrl.Result{}, err
+		}
 	}
 
 	r.recordApplyEvent(rule, action)
@@ -216,6 +211,16 @@ func (r *NATPolicyRuleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		interval = r.Config.SyncInterval
 	}
 	return ctrl.Result{RequeueAfter: interval}, nil
+}
+
+func (r *NATPolicyRuleReconciler) updateStatusResult(ctx context.Context, rule *v1alpha1.NATPolicyRule, phase, reason, message string, conflicts []v1alpha1.NATConflict, before *v1alpha1.NATPolicyRuleStatus, requeueAfter time.Duration) (ctrl.Result, error) {
+	r.setCondition(rule, phase, reason, message, conflicts)
+	if before == nil || !reflect.DeepEqual(*before, rule.Status) {
+		if err := r.updateStatus(ctx, rule); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 func (r *NATPolicyRuleReconciler) recordApplyEvent(rule *v1alpha1.NATPolicyRule, action natApplyAction) {
@@ -233,6 +238,20 @@ func (r *NATPolicyRuleReconciler) recordApplyEvent(rule *v1alpha1.NATPolicyRule,
 }
 
 func (r *NATPolicyRuleReconciler) applyDesired(ctx context.Context, rule *v1alpha1.NATPolicyRule, desired *routers.NATPolicy) (natApplyAction, error) {
+	var action natApplyAction
+	err := r.RouterMutations.Do(ctx, func() error {
+		var err error
+		action, err = r.applyDesiredLocked(ctx, rule, desired)
+		return err
+	})
+	if err != nil {
+		return natApplyUnchanged, err
+	}
+	return action, nil
+}
+
+// applyDesiredLocked must be called while holding a router mutation transaction.
+func (r *NATPolicyRuleReconciler) applyDesiredLocked(ctx context.Context, rule *v1alpha1.NATPolicyRule, desired *routers.NATPolicy) (natApplyAction, error) {
 	policies, err := r.Router.ListNATRules(ctx)
 	if err != nil {
 		return natApplyUnchanged, fmt.Errorf("listing NAT policies: %w", err)
@@ -353,18 +372,14 @@ func (r *NATPolicyRuleReconciler) recoverCreatedPolicy(ctx context.Context, rule
 }
 
 func (r *NATPolicyRuleReconciler) withdrawOwnedPolicy(ctx context.Context, rule *v1alpha1.NATPolicyRule) error {
-	policies, err := r.Router.ListNATRules(ctx)
+	var owned *routers.NATPolicy
+	err := r.RouterMutations.Do(ctx, func() error {
+		var err error
+		owned, err = r.deleteOwnedPolicyLocked(ctx, rule)
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	owned, err := findOwnedPolicy(policies, rule)
-	if err != nil {
-		return err
-	}
-	if owned != nil {
-		if err := r.Router.DeleteNATRule(ctx, owned.ID); err != nil && !isRouterNotFound(err) {
-			return err
-		}
 	}
 	clearAppliedNATStatus(rule)
 	if owned != nil && r.Recorder != nil {
@@ -373,14 +388,44 @@ func (r *NATPolicyRuleReconciler) withdrawOwnedPolicy(ctx context.Context, rule 
 	return nil
 }
 
+// deleteOwnedPolicyLocked removes any policy owned by rule. The caller must
+// hold the router mutation transaction.
+func (r *NATPolicyRuleReconciler) deleteOwnedPolicyLocked(ctx context.Context, rule *v1alpha1.NATPolicyRule) (*routers.NATPolicy, error) {
+	policies, err := r.Router.ListNATRules(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing NAT policies: %w", err)
+	}
+	owned, err := findOwnedPolicy(policies, rule)
+	if err != nil {
+		return nil, err
+	}
+	if owned != nil {
+		if err := r.Router.DeleteNATRule(ctx, owned.ID); err != nil && !isRouterNotFound(err) {
+			return nil, fmt.Errorf("deleting NAT policy %s: %w", owned.ID, err)
+		}
+	}
+	return owned, nil
+}
+
 func clearAppliedNATStatus(rule *v1alpha1.NATPolicyRule) {
 	rule.Status.RouterRuleID = ""
 	rule.Status.RuleIndex = nil
+	rule.Status.ResolvedWANInterfaceID = ""
+	rule.Status.BoundWANInterfaceName = ""
 	rule.Status.ResolvedDestinationIP = ""
 	rule.Status.ResolvedDestinationPort = 0
 	rule.Status.ResolvedProtocol = ""
 	rule.Status.ServiceStatus = nil
 	rule.Status.GatewayStatus = nil
+}
+
+func clearInactiveNATDestinationStatus(rule *v1alpha1.NATPolicyRule) {
+	if rule.Spec.ServiceRef == nil {
+		rule.Status.ServiceStatus = nil
+	}
+	if rule.Spec.GatewayRef == nil {
+		rule.Status.GatewayStatus = nil
+	}
 }
 
 func (r *NATPolicyRuleReconciler) resolveWANInterface(ctx context.Context, rule *v1alpha1.NATPolicyRule) (interfaceID, warning string, err error) {
@@ -428,18 +473,14 @@ func (r *NATPolicyRuleReconciler) resolveWANInterface(ctx context.Context, rule 
 }
 
 func (r *NATPolicyRuleReconciler) handleDeletion(ctx context.Context, rule *v1alpha1.NATPolicyRule) (ctrl.Result, error) {
-	policies, err := r.Router.ListNATRules(ctx)
-	if err != nil {
-		return r.blockDeletion(ctx, rule, fmt.Errorf("listing NAT policies: %w", err))
-	}
-	owned, err := findOwnedPolicy(policies, rule)
+	var owned *routers.NATPolicy
+	err := r.RouterMutations.Do(ctx, func() error {
+		var err error
+		owned, err = r.deleteOwnedPolicyLocked(ctx, rule)
+		return err
+	})
 	if err != nil {
 		return r.blockDeletion(ctx, rule, err)
-	}
-	if owned != nil {
-		if err := r.Router.DeleteNATRule(ctx, owned.ID); err != nil && !isRouterNotFound(err) {
-			return r.blockDeletion(ctx, rule, fmt.Errorf("deleting NAT policy %s: %w", owned.ID, err))
-		}
 	}
 
 	if r.Recorder != nil && owned != nil {
@@ -616,7 +657,7 @@ func detectNATConflicts(all []*routers.NATPolicy, portForwards []*unifi.PortForw
 		if policy.InInterface != "" && desired.InInterface != "" && policy.InInterface != desired.InInterface {
 			continue
 		}
-		if !policyMatchesPort(policy, wanPort) {
+		if !natPolicyMatchesPortSpec(policy, ports.FromPort(wanPort)) {
 			continue
 		}
 		if !natpolicy.ProtocolsOverlap(policy.Protocol, desired.Protocol) {
@@ -669,10 +710,6 @@ func detectNATConflicts(all []*routers.NATPolicy, portForwards []*unifi.PortForw
 	return conflicts
 }
 
-func policyMatchesPort(policy *routers.NATPolicy, wanted int) bool {
-	return natPolicyMatchesPortSpec(policy, ports.FromPort(wanted))
-}
-
 func natPolicyMatchesPortSpec(policy *routers.NATPolicy, wanted ports.Spec) bool {
 	filter := policy.DestinationFilter
 	if filter.FilterType == "" || strings.EqualFold(filter.FilterType, "NONE") {
@@ -687,18 +724,7 @@ func natPolicyMatchesPortSpec(policy *routers.NATPolicy, wanted ports.Spec) bool
 		// An unparseable foreign filter is treated conservatively.
 		return true
 	}
-	return portSpecsOverlap(spec, wanted)
-}
-
-func portSpecsOverlap(a, b ports.Spec) bool {
-	for _, ar := range a.Ranges() {
-		for _, br := range b.Ranges() {
-			if ar.From <= br.To && br.From <= ar.To {
-				return true
-			}
-		}
-	}
-	return false
+	return spec.Overlaps(wanted)
 }
 
 // checkStandardPortForwardNATConflicts rejects a standard port forward that
@@ -759,11 +785,16 @@ func (r *NATPolicyRuleReconciler) setCondition(rule *v1alpha1.NATPolicyRule, pha
 		ObservedGeneration: rule.Generation,
 	})
 	if phase == v1alpha1.NATPhaseFailed {
-		now := metav1.Now()
-		rule.Status.ErrorInfo = &v1alpha1.ErrorInfo{
-			Code:            reason,
-			Message:         message,
-			LastFailureTime: &now,
+		if existing := rule.Status.ErrorInfo; existing != nil && existing.Code == reason && existing.Message == message && existing.LastFailureTime != nil {
+			// Preserve the timestamp for an identical repeated failure so status
+			// does not churn on periodic retries.
+		} else {
+			now := metav1.Now()
+			rule.Status.ErrorInfo = &v1alpha1.ErrorInfo{
+				Code:            reason,
+				Message:         message,
+				LastFailureTime: &now,
+			}
 		}
 	} else {
 		rule.Status.ErrorInfo = nil
@@ -791,6 +822,9 @@ func (r *NATPolicyRuleReconciler) updateStatus(ctx context.Context, rule *v1alph
 // SetupWithManager registers the controller. It is optional when the CRD is
 // not installed, just like PortForwardRule.
 func (r *NATPolicyRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := r.RouterMutations.validate(); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.NATPolicyRule{}).
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.rulesForService)).
@@ -811,24 +845,5 @@ func (r *NATPolicyRuleReconciler) rulesForService(ctx context.Context, obj clien
 	if !ok {
 		return nil
 	}
-	var list v1alpha1.NATPolicyRuleList
-	if err := r.List(ctx, &list); err != nil {
-		return nil
-	}
-	var requests []reconcile.Request
-	for i := range list.Items {
-		rule := &list.Items[i]
-		ref := rule.Spec.ServiceRef
-		if ref == nil {
-			continue
-		}
-		namespace := rule.Namespace
-		if ref.Namespace != nil {
-			namespace = *ref.Namespace
-		}
-		if ref.Name == svc.Name && namespace == svc.Namespace {
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(rule)})
-		}
-	}
-	return requests
+	return matchingServiceRequests(ctx, r.Client, &v1alpha1.NATPolicyRuleList{}, svc)
 }

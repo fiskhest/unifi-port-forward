@@ -54,10 +54,11 @@ func newNATTestEnv(t *testing.T, objects ...client.Object) *natTestEnv {
 	mockRouter.SetWANNetworks(routers.WANNetwork{ID: "wan-network-id", Name: "WAN"})
 	return &natTestEnv{
 		reconciler: &NATPolicyRuleReconciler{
-			Client: fakeClient,
-			Scheme: scheme,
-			Router: mockRouter,
-			Config: &config.Config{SyncInterval: 5 * 60 * 1e9},
+			Client:          fakeClient,
+			Scheme:          scheme,
+			Router:          mockRouter,
+			Config:          &config.Config{SyncInterval: 5 * 60 * 1e9},
+			RouterMutations: NewRouterMutationLock(),
 		},
 		router: mockRouter,
 		client: fakeClient,

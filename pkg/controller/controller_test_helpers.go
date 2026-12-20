@@ -54,11 +54,12 @@ func NewControllerTestEnv(t *testing.T) *ControllerTestEnv {
 
 	// Create controller with client assignment
 	controller := &PortForwardReconciler{
-		Client:         fakeClient,
-		Router:         mockRouter,
-		Scheme:         scheme,
-		Config:         &config.Config{Debug: true},
-		EventPublisher: NewEventPublisher(fakeClient, nil, scheme), // Recorder is nil for tests
+		Client:          fakeClient,
+		Router:          mockRouter,
+		Scheme:          scheme,
+		Config:          &config.Config{Debug: true},
+		EventPublisher:  NewEventPublisher(fakeClient, nil, scheme), // Recorder is nil for tests
+		RouterMutations: NewRouterMutationLock(),
 	}
 
 	// Initialize duplicate event detection

@@ -2,16 +2,18 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"unifi-port-forward/pkg/config"
+	"unifi-port-forward/pkg/destination"
+	"unifi-port-forward/pkg/helpers"
 	"unifi-port-forward/pkg/routers"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -24,35 +26,36 @@ type PeriodicReconciler struct {
 	Router routers.Router
 	Config *config.Config
 
+	RouterMutations *RouterMutationLock
+	ops             *PortForwardReconciler
+
 	// Periodic reconciliation specific
 	ticker         *time.Ticker
 	stopCh         chan struct{}
 	eventPublisher *EventPublisher
-	recorder       record.EventRecorder
 	interval       time.Duration
-
-	// Concurrency control
-	semaphore             chan struct{}
-	activeReconciliations sync.WaitGroup
 }
 
-// NewPeriodicReconciler creates a new periodic reconciler with fixed 15-minute intervals
-func NewPeriodicReconciler(client client.Client, scheme *runtime.Scheme, router routers.Router, config *config.Config, eventPublisher *EventPublisher, recorder record.EventRecorder) *PeriodicReconciler {
+// NewPeriodicReconciler creates a new periodic reconciler using the configured sync interval
+func NewPeriodicReconciler(client client.Client, scheme *runtime.Scheme, router routers.Router, config *config.Config, eventPublisher *EventPublisher, routerMutations *RouterMutationLock) *PeriodicReconciler {
 	return &PeriodicReconciler{
-		Client:         client,
-		Scheme:         scheme,
-		Router:         router,
-		Config:         config,
-		eventPublisher: eventPublisher,
-		recorder:       recorder,
-		interval:       config.SyncInterval,
-		stopCh:         make(chan struct{}),
-		semaphore:      make(chan struct{}, 3), // Max 3 concurrent reconciliations
+		Client:          client,
+		Scheme:          scheme,
+		Router:          router,
+		Config:          config,
+		RouterMutations: routerMutations,
+		ops:             &PortForwardReconciler{Router: router, Config: config},
+		eventPublisher:  eventPublisher,
+		interval:        config.SyncInterval,
+		stopCh:          make(chan struct{}),
 	}
 }
 
 // Start begins the periodic reconciliation loop
 func (r *PeriodicReconciler) Start(ctx context.Context) error {
+	if err := r.RouterMutations.validate(); err != nil {
+		return err
+	}
 	logger := ctrllog.FromContext(ctx).WithValues("component", "periodic-reconciler")
 	logger.V(1).Info("Starting periodic reconciler", "interval", r.interval.String())
 
@@ -89,9 +92,6 @@ func (r *PeriodicReconciler) Stop() error {
 		r.ticker.Stop()
 	}
 
-	// Wait for all active reconciliations to complete
-	r.activeReconciliations.Wait()
-
 	logger.Info("Periodic reconciler stopped successfully")
 	return nil
 }
@@ -111,8 +111,6 @@ func (r *PeriodicReconciler) performPeriodicReconciliation(ctx context.Context) 
 
 // performFullReconciliation performs the complete reconciliation process
 func (r *PeriodicReconciler) performFullReconciliation(ctx context.Context, startTime time.Time) error {
-	unlock := lockRouterMutations()
-	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("component", "periodic-reconciler")
 
 	allRouterRules, err := r.Router.ListAllPortForwards(ctx)
@@ -127,57 +125,79 @@ func (r *PeriodicReconciler) performFullReconciliation(ctx context.Context, star
 	}
 	logger.V(1).Info("Retrieved managed services", "count", len(managedServices))
 
-	driftDetector := &DriftDetector{Client: r.Client, Router: r.Router}
+	driftDetector := &DriftDetector{Client: r.Client}
 	driftAnalyses, err := driftDetector.AnalyzeAllServicesDrift(ctx, managedServices, allRouterRules)
 	if err != nil {
 		return fmt.Errorf("failed to analyze drift: %w", err)
 	}
 
-	logger.V(1).Info("Starting periodic reconciliation cycle", "total_services", len(driftAnalyses))
-
 	servicesWithDrift := 0
 	correctedRules := 0
 	failedOperations := 0
 
+	// Keep the process-wide port tracker seeded for services that need no
+	// correction. Drifting services reserve refreshed desired ports inside
+	// their mutation transaction instead of from this snapshot.
 	for _, analysis := range driftAnalyses {
 		if analysis.HasDrift {
-			service := analysis.Service
-			servicesWithDrift++
-			logger.Info("Drift detected for service",
-				"service", analysis.ServiceName,
-				"missing_rules", len(analysis.MissingRules),
-				"wrong_rules", len(analysis.WrongRules),
-				"extra_rules", len(analysis.ExtraRules))
+			continue
+		}
+		if err := r.reserveServicePorts(ctx, analysis); err != nil {
+			logger.Error(err, "Failed to reserve ports for service", "service", analysis.ServiceName)
+			failedOperations++
+		}
+	}
 
+	logger.V(1).Info("Starting periodic reconciliation cycle", "total_services", len(driftAnalyses))
+
+	for _, analysis := range driftAnalyses {
+		if !analysis.HasDrift {
+			continue
+		}
+
+		result := r.reconcileServiceDrift(ctx, driftDetector, analysis)
+		if result.skipped {
+			logger.V(1).Info("Skipping drift correction; service state changed or is no longer manageable",
+				"service", analysis.ServiceName, "reason", result.err.Error())
+			continue
+		}
+
+		service := result.service
+		hasDrift := result.analysis != nil && result.analysis.HasDrift
+		if result.err != nil {
+			logger.Error(result.err, "Failed to correct drift for service", "service", analysis.ServiceName)
+			failedOperations++
+
+			if hasDrift {
+				servicesWithDrift++
+				if r.eventPublisher != nil {
+					r.eventPublisher.PublishDriftDetectedEvent(ctx, service, result.analysis)
+				}
+			}
 			if r.eventPublisher != nil {
-				r.eventPublisher.PublishDriftDetectedEvent(ctx, service, analysis)
+				r.eventPublisher.PublishDriftCorrectionFailedEvent(ctx, service, result.analysis, result.err)
+				r.eventPublisher.PublishServicePeriodicReconciliationCompletedEvent(ctx, service, hasDrift, 0, 1)
 			}
+			continue
+		}
 
-			if err := r.correctServiceDrift(ctx, analysis); err != nil {
-				logger.Error(err, "Failed to correct drift for service", "service", analysis.ServiceName)
-				failedOperations++
+		if !hasDrift {
+			logger.V(1).Info("Drift no longer present after refresh", "service", analysis.ServiceName)
+			continue
+		}
 
-				if r.eventPublisher != nil {
-					r.eventPublisher.PublishDriftCorrectionFailedEvent(ctx, service, analysis, err)
-				}
+		servicesWithDrift++
+		logger.Info("Drift detected for service",
+			"service", analysis.ServiceName,
+			"missing_rules", len(result.analysis.MissingRules),
+			"wrong_rules", len(result.analysis.WrongRules),
+			"extra_rules", len(result.analysis.ExtraRules))
 
-				// Publish periodic reconciliation completed event for this service (failure) - ONLY when drift existed
-				if r.eventPublisher != nil {
-					r.eventPublisher.PublishServicePeriodicReconciliationCompletedEvent(ctx, service, true, 0, 1)
-				}
-			} else {
-				rulesCorrected := len(analysis.MissingRules) + len(analysis.WrongRules) + len(analysis.ExtraRules)
-				correctedRules += rulesCorrected
-
-				if r.eventPublisher != nil {
-					r.eventPublisher.PublishDriftCorrectedEvent(ctx, service, analysis)
-				}
-
-				// Publish periodic reconciliation completed event for this service (success) - ONLY when drift existed
-				if r.eventPublisher != nil {
-					r.eventPublisher.PublishServicePeriodicReconciliationCompletedEvent(ctx, service, true, rulesCorrected, 0)
-				}
-			}
+		correctedRules += result.rulesCorrected
+		if r.eventPublisher != nil {
+			r.eventPublisher.PublishDriftDetectedEvent(ctx, service, result.analysis)
+			r.eventPublisher.PublishDriftCorrectedEvent(ctx, service, result.analysis)
+			r.eventPublisher.PublishServicePeriodicReconciliationCompletedEvent(ctx, service, true, result.rulesCorrected, 0)
 		}
 	}
 
@@ -192,10 +212,144 @@ func (r *PeriodicReconciler) performFullReconciliation(ctx context.Context, star
 	return nil
 }
 
-// correctServiceDrift applies corrections for a service that has drift
-func (r *PeriodicReconciler) correctServiceDrift(ctx context.Context, analysis *DriftAnalysis) error {
-	_ = ctrllog.FromContext(ctx).WithValues("component", "periodic-reconciler", "service", analysis.ServiceName)
+// serviceStateSkipError marks a Service that no longer needs periodic work
+// (deleted, unannotated, unsupported, or without a resolvable address), as
+// opposed to a transient cluster or router failure.
+type serviceStateSkipError struct {
+	reason error
+}
 
+func (e *serviceStateSkipError) Error() string { return e.reason.Error() }
+func (e *serviceStateSkipError) Unwrap() error { return e.reason }
+
+func skipServiceState(err error) error { return &serviceStateSkipError{reason: err} }
+
+func isServiceStateSkip(err error) bool {
+	var skip *serviceStateSkipError
+	return errors.As(err, &skip)
+}
+
+// refreshDesiredState re-reads the Service and recomputes desired rules
+// outside the router mutation transaction so a correction cannot act on a
+// snapshot that predates a Service update.
+func (r *PeriodicReconciler) refreshDesiredState(ctx context.Context, service *corev1.Service) (*corev1.Service, []routers.PortConfig, error) {
+	latest := &corev1.Service{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(service), latest); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, skipServiceState(err)
+		}
+		return nil, nil, err
+	}
+	desired, err := desiredPortConfigs(ctx, r.Client, latest)
+	if err != nil {
+		if destination.IsClientError(err) {
+			return nil, nil, err
+		}
+		return nil, nil, skipServiceState(err)
+	}
+	return latest, desired, nil
+}
+
+func (r *PeriodicReconciler) lockAndRefreshService(ctx context.Context, analysis *DriftAnalysis) (*corev1.Service, []routers.PortConfig, func(), error) {
+	unlock, err := r.RouterMutations.lockService(ctx, analysis.ServiceName)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	service, desired, err := r.refreshDesiredState(ctx, analysis.Service)
+	if err != nil {
+		unlock()
+		return nil, nil, nil, err
+	}
+	return service, desired, unlock, nil
+}
+
+// reserveServicePorts refreshes a non-drifting Service under its per-Service
+// lock and reserves its desired ports so the tracker is not seeded from a
+// stale snapshot.
+func (r *PeriodicReconciler) reserveServicePorts(ctx context.Context, analysis *DriftAnalysis) error {
+	service, desired, unlock, err := r.lockAndRefreshService(ctx, analysis)
+	if err != nil {
+		if isServiceStateSkip(err) {
+			ctrllog.FromContext(ctx).V(1).Info("Skipping port reservation; service state changed or is no longer manageable",
+				"service", analysis.ServiceName, "reason", err.Error())
+			return nil
+		}
+		return fmt.Errorf("refreshing service %s: %w", analysis.ServiceName, err)
+	}
+	defer unlock()
+
+	serviceKey := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	// Replace claims inside the router mutation transaction so port tracker
+	// ordering matches the router mutations that claim those ports.
+	return r.RouterMutations.Do(ctx, func() error {
+		if err := helpers.ReplacePortClaims(desired, serviceKey); err != nil {
+			return fmt.Errorf("failed to reserve ports for %s: %w", serviceKey, err)
+		}
+		return nil
+	})
+}
+
+type serviceDriftResult struct {
+	service        *corev1.Service
+	analysis       *DriftAnalysis
+	rulesCorrected int
+	err            error
+	skipped        bool
+}
+
+// reconcileServiceDrift refreshes one Service and, if drift remains against
+// fresh router state, corrects it inside one router mutation transaction.
+func (r *PeriodicReconciler) reconcileServiceDrift(ctx context.Context, detector *DriftDetector, analysis *DriftAnalysis) serviceDriftResult {
+	service, desiredRules, unlock, err := r.lockAndRefreshService(ctx, analysis)
+	if err != nil {
+		if isServiceStateSkip(err) {
+			return serviceDriftResult{skipped: true, err: err}
+		}
+		return serviceDriftResult{
+			service:  analysis.Service,
+			analysis: analysis,
+			err:      fmt.Errorf("refreshing service %s: %w", analysis.ServiceName, err),
+		}
+	}
+	defer unlock()
+
+	var fresh *DriftAnalysis
+	err = r.RouterMutations.Do(ctx, func() error {
+		freshRules, err := r.Router.ListAllPortForwards(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to list router rules: %w", err)
+		}
+
+		fresh = detector.analyzeServiceDriftFromDesired(service, desiredRules, freshRules)
+		if err := helpers.ReservePorts(fresh.DesiredRules, fresh.ServiceName); err != nil {
+			return err
+		}
+		if !fresh.HasDrift {
+			return helpers.ReplacePortClaims(fresh.DesiredRules, fresh.ServiceName)
+		}
+		if err := r.applyServiceDriftCorrectionLocked(ctx, fresh); err != nil {
+			return err
+		}
+		return helpers.ReplacePortClaims(fresh.DesiredRules, fresh.ServiceName)
+	})
+	if err != nil {
+		failureAnalysis := analysis
+		if fresh != nil {
+			failureAnalysis = fresh
+		}
+		return serviceDriftResult{service: service, analysis: failureAnalysis, err: err}
+	}
+
+	corrected := 0
+	if fresh.HasDrift {
+		corrected = len(fresh.MissingRules) + len(fresh.WrongRules) + len(fresh.ExtraRules)
+	}
+	return serviceDriftResult{service: service, analysis: fresh, rulesCorrected: corrected}
+}
+
+// applyServiceDriftCorrectionLocked applies corrections for a service that has
+// drift. The caller must hold the router mutation transaction.
+func (r *PeriodicReconciler) applyServiceDriftCorrectionLocked(ctx context.Context, analysis *DriftAnalysis) error {
 	var operations []PortOperation
 	var createOperations []PortOperation
 
@@ -261,20 +415,11 @@ func (r *PeriodicReconciler) correctServiceDrift(ctx context.Context, analysis *
 	return nil
 }
 
-// executeOperations executes port operations with proper error handling
-// This reuses the existing operation execution logic from unified_operations.go
+// executeOperations executes port operations while the router mutation
+// transaction is already held. This reuses the existing operation execution
+// logic from unified_operations.go.
 func (r *PeriodicReconciler) executeOperations(ctx context.Context, operations []PortOperation) (*OperationResult, error) {
-	// Create a temporary reconciler to reuse existing operation execution logic
-	tempReconciler := &PortForwardReconciler{
-		Client:         r.Client,
-		Scheme:         r.Scheme,
-		Router:         r.Router,
-		Config:         r.Config,
-		EventPublisher: r.eventPublisher,
-		Recorder:       r.recorder,
-	}
-
-	return tempReconciler.executeOperations(ctx, operations)
+	return r.ops.executeOperationsLocked(ctx, operations)
 }
 
 // getAllManagedServices retrieves all Kubernetes services that should be managed by the controller

@@ -180,17 +180,20 @@ func (router *UnifiRouter) AddPort(ctx context.Context, config PortConfig) error
 		return err
 	}
 
+	src, srcLimited, srcLimitType := SourceLimit(config.SrcIP)
 	portforward := &unifi.PortForward{
-		SiteID:        router.SiteID,
-		DestinationIP: "any",
-		Enabled:       config.Enabled,
-		Fwd:           config.DstIP,
-		FwdPort:       config.FwdPort.String(),
-		DstPort:       config.DstPort.String(),
-		Name:          config.Name,
-		PfwdInterface: config.Interface,
-		Proto:         config.Protocol,
-		Src:           "any",
+		SiteID:             router.SiteID,
+		DestinationIP:      "any",
+		Enabled:            config.Enabled,
+		Fwd:                config.DstIP,
+		FwdPort:            config.FwdPort.String(),
+		DstPort:            config.DstPort.String(),
+		Name:               config.Name,
+		PfwdInterface:      config.Interface,
+		Proto:              config.Protocol,
+		Src:                src,
+		SrcLimitingEnabled: srcLimited,
+		SrcLimitingType:    srcLimitType,
 	}
 
 	logger.V(1).Info("Sending port forward creation to UniFi API",
@@ -260,18 +263,21 @@ func (router *UnifiRouter) UpdatePort(ctx context.Context, port ports.Spec, conf
 		"new_name", config.Name,
 	)
 
+	src, srcLimited, srcLimitType := SourceLimit(config.SrcIP)
 	portforward := &unifi.PortForward{
-		ID:            pf.ID,
-		SiteID:        router.SiteID,
-		DestinationIP: pf.DestinationIP, // Preserve existing source filter
-		Enabled:       config.Enabled,
-		Fwd:           config.DstIP,
-		FwdPort:       config.FwdPort.String(),
-		DstPort:       config.DstPort.String(),
-		Name:          config.Name,
-		PfwdInterface: config.Interface,
-		Proto:         config.Protocol,
-		Src:           pf.Src, // Preserve existing source filter
+		ID:                 pf.ID,
+		SiteID:             router.SiteID,
+		DestinationIP:      pf.DestinationIP, // Preserve existing source IP filter
+		Enabled:            config.Enabled,
+		Fwd:                config.DstIP,
+		FwdPort:            config.FwdPort.String(),
+		DstPort:            config.DstPort.String(),
+		Name:               config.Name,
+		PfwdInterface:      config.Interface,
+		Proto:              config.Protocol,
+		Src:                src,
+		SrcLimitingEnabled: srcLimited,
+		SrcLimitingType:    srcLimitType,
 	}
 
 	var result *unifi.PortForward

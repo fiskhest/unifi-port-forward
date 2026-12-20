@@ -71,6 +71,9 @@ func parsePortMappingAnnotation(annotation string) ([]PortMapping, error) {
 		mappings = append(mappings, mapping)
 	}
 
+	if len(mappings) == 0 {
+		return nil, fmt.Errorf("no valid port mappings found")
+	}
 	return mappings, nil
 }
 
@@ -226,14 +229,12 @@ func GetServicePortByName(service *v1.Service, portName string) *v1.ServicePort 
 	return nil
 }
 
-// GetPortConfigs creates multiple PortConfigs from a service (supports multiple ports).
-//
-// destIP is the already-resolved forwarding address: a LoadBalancer ingress IP,
-// or a node address for a NodePort service.
-func GetPortConfigs(service *v1.Service, destIP, annotationKey string) ([]routers.PortConfig, error) {
-	serviceKey := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+type mappedServicePort struct {
+	servicePort   v1.ServicePort
+	externalPorts ports.Spec
+}
 
-	// Parse annotation
+func mappedServicePorts(service *v1.Service, annotationKey string) ([]mappedServicePort, error) {
 	annotation := service.Annotations[annotationKey]
 	if annotation == "" {
 		return nil, fmt.Errorf("no port annotation found")
@@ -244,63 +245,109 @@ func GetPortConfigs(service *v1.Service, destIP, annotationKey string) ([]router
 		return nil, fmt.Errorf("failed to parse port mapping: %w", err)
 	}
 
-	// Validate mappings against service definition
 	if err := validatePortMappings(service, mappings); err != nil {
 		return nil, err
 	}
 
-	var configs []routers.PortConfig
-
-	// Create PortConfig for each service port
+	var mapped []mappedServicePort
 	for _, servicePort := range service.Spec.Ports {
-		// Find matching annotation mapping
-		var matched PortMapping
-		var foundMapping bool
-
 		for _, mapping := range mappings {
-			if mapping.PortName == servicePort.Name {
-				matched = mapping
-				foundMapping = true
-				break
+			if mapping.PortName != servicePort.Name {
+				continue
 			}
+			mapped = append(mapped, mappedServicePort{
+				servicePort:   servicePort,
+				externalPorts: externalSpec(mapping, int(servicePort.Port)),
+			})
+			break
 		}
+	}
+	return mapped, nil
+}
 
-		// Skip ports not mentioned in annotation
-		if !foundMapping {
-			continue
-		}
+// ExternalPortClaim is one Service port's claim on the WAN side.
+type ExternalPortClaim struct {
+	Ports    ports.Spec
+	Protocol string
+}
 
+// ExternalPortClaims returns the external ports a Service's mapping annotation
+// claims, paired with each mapped Service port's transport protocol.
+func ExternalPortClaims(service *v1.Service, annotationKey string) ([]ExternalPortClaim, error) {
+	mapped, err := mappedServicePorts(service, annotationKey)
+	if err != nil {
+		return nil, err
+	}
+	claims := make([]ExternalPortClaim, 0, len(mapped))
+	for _, item := range mapped {
+		claims = append(claims, ExternalPortClaim{
+			Ports:    item.externalPorts,
+			Protocol: strings.ToLower(string(item.servicePort.Protocol)),
+		})
+	}
+	return claims, nil
+}
+
+// BuildPortConfigs creates the desired PortConfigs for a service without
+// reserving the external ports in the process-wide port tracker.
+func BuildPortConfigs(service *v1.Service, destIP, annotationKey string) ([]routers.PortConfig, error) {
+	mapped, err := mappedServicePorts(service, annotationKey)
+	if err != nil {
+		return nil, err
+	}
+
+	var configs []routers.PortConfig
+	for _, item := range mapped {
+		servicePort := item.servicePort
 		basePort, err := forwardBasePort(service, servicePort)
 		if err != nil {
 			return nil, err
 		}
 
-		externalPorts := externalSpec(matched, int(servicePort.Port))
+		externalPorts := item.externalPorts
 		forwardPorts, err := forwardSpec(externalPorts, basePort, service.Spec.Type != v1.ServiceTypeNodePort)
 		if err != nil {
 			return nil, err
 		}
 
-		// Check for port conflicts with other services
-		if err := CheckPortConflict(externalPorts, serviceKey); err != nil {
+		protocol := strings.ToLower(string(servicePort.Protocol))
+		name := fmt.Sprintf("%s/%s:%s", service.Namespace, service.Name, servicePort.Name)
+
+		if forwardPorts.Count() <= 1 {
+			configs = append(configs, routers.PortConfig{
+				Name:      name,
+				DstPort:   externalPorts, // External port(s) from annotation
+				FwdPort:   forwardPorts,  // Internal service port(s)
+				Enabled:   true,
+				Interface: "wan",
+				DstIP:     destIP,
+				SrcIP:     "any",
+				Protocol:  protocol,
+			})
+			continue
+		}
+		if err := forwardPorts.CheckExpandedSize(); err != nil {
 			return nil, err
 		}
 
-		// Mark these ports as used by this service
-		markPortsUsed(externalPorts, serviceKey)
-
-		protocol := strings.ToLower(string(servicePort.Protocol))
-
-		configs = append(configs, routers.PortConfig{
-			Name:      fmt.Sprintf("%s/%s:%s", service.Namespace, service.Name, servicePort.Name),
-			DstPort:   externalPorts, // External port(s) from annotation
-			FwdPort:   forwardPorts,  // Internal service port(s)
-			Enabled:   true,
-			Interface: "wan",
-			DstIP:     destIP,
-			SrcIP:     "any",
-			Protocol:  protocol,
-		})
+		dstPorts := externalPorts.Singles()
+		fwdPorts := forwardPorts.Singles()
+		if len(dstPorts) != len(fwdPorts) {
+			return nil, fmt.Errorf("external ports %s cover %d ports but internal ports %s cover %d; must match one-for-one",
+				externalPorts, len(dstPorts), forwardPorts, len(fwdPorts))
+		}
+		for i := range dstPorts {
+			configs = append(configs, routers.PortConfig{
+				Name:      fmt.Sprintf("%s:%s", name, dstPorts[i]),
+				DstPort:   dstPorts[i],
+				FwdPort:   fwdPorts[i],
+				Enabled:   true,
+				Interface: "wan",
+				DstIP:     destIP,
+				SrcIP:     "any",
+				Protocol:  protocol,
+			})
+		}
 	}
 
 	return configs, nil

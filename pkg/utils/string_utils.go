@@ -2,7 +2,6 @@ package utils
 
 import (
 	"context"
-	"strconv"
 	"strings"
 
 	"unifi-port-forward/pkg/config"
@@ -16,76 +15,11 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 )
 
-// extractServiceKeyFromRuleName extracts service namespace/name from rule name
-func extractServiceKeyFromRuleName(ruleName string) string {
-	// For controller-managed rules, extract namespace/service from namespace/service:port
-	parts := strings.Split(ruleName, ":")
-	if len(parts) >= 1 {
-		// Take the part before colon (namespace/service)
-		servicePart := strings.TrimSpace(parts[0])
-		if servicePart != "" {
-			return servicePart
-		}
-	}
-	return ""
-}
-
-// isManagedRule checks if a rule follows the controller's naming pattern
-func isManagedRule(ruleName string) bool {
-	// Controller rules have format: namespace/service:port
-	// Must contain both / and :, and they must be in the right order
-	slashIndex := strings.Index(ruleName, "/")
-	colonIndex := strings.Index(ruleName, ":")
-
-	// Must have both separators and slash must come before colon
-	if slashIndex == -1 || colonIndex == -1 || slashIndex >= colonIndex {
-		return false
-	}
-
-	// Must have content before slash, between slash and colon, and after colon
-	if slashIndex == 0 || colonIndex == slashIndex+1 || colonIndex == len(ruleName)-1 {
-		return false
-	}
-
-	return true
-}
-
-// ExtractServiceKeyFromRuleName extracts service namespace/name from rule name (exported)
+// ExtractServiceKeyFromRuleName extracts the namespace/name prefix of a
+// controller-managed rule name ("namespace/service:port").
 func ExtractServiceKeyFromRuleName(ruleName string) string {
-	return extractServiceKeyFromRuleName(ruleName)
-}
-
-// ExtractServiceKeyFromRuleNameUnexported extracts service namespace/name from rule name (unexported for helpers)
-func ExtractServiceKeyFromRuleNameUnexported(ruleName string) string {
-	return extractServiceKeyFromRuleName(ruleName)
-}
-
-// IsManagedRule checks if a rule follows the controller's naming pattern (exported)
-func IsManagedRule(ruleName string) bool {
-	return isManagedRule(ruleName)
-}
-
-// IsManagedRuleUnexported checks if a rule follows the controller's naming pattern (unexported for helpers)
-func IsManagedRuleUnexported(ruleName string) bool {
-	return isManagedRule(ruleName)
-}
-
-// ParseIntField parses a string field to int with fallback
-func ParseIntField(input string) int {
-	if input == "" {
-		return 0
-	}
-	if result, err := strconv.Atoi(input); err == nil && result > 0 {
-		return result
-	}
-	return 0
-}
-
-// RuleBelongsToService checks if a port forward rule belongs to a specific service
-func RuleBelongsToService(ruleName, namespace, serviceName string) bool {
-	// Expected format: namespace/service:port
-	expectedPrefix := namespace + "/" + serviceName + ":"
-	return strings.HasPrefix(ruleName, expectedPrefix)
+	servicePart, _, _ := strings.Cut(ruleName, ":")
+	return strings.TrimSpace(servicePart)
 }
 
 // createUncachedClient creates a new uncached client to overcome CRD discovery issues

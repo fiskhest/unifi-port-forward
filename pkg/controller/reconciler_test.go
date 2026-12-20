@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/filipowm/go-unifi/unifi"
+
 	"unifi-port-forward/pkg/config"
 
 	corev1 "k8s.io/api/core/v1"
@@ -336,8 +338,8 @@ func TestReconcile_FailedCleanup(t *testing.T) {
 	// Verify rule exists
 	env.AssertRuleExistsByName(t, "default/cleanup-test:http")
 
-	// Enable simulated failure for RemovePort operation
-	env.MockRouter.SetSimulatedFailure("RemovePort", true)
+	// Enable simulated failure for ID-targeted delete operation
+	env.MockRouter.SetSimulatedFailure("DeletePortForwardByID", true)
 
 	// Delete service
 	if err := env.DeleteServiceByName(ctx, "default", "cleanup-test"); err != nil {
@@ -347,8 +349,8 @@ func TestReconcile_FailedCleanup(t *testing.T) {
 	// Reset operation counts to ensure clean state
 	env.MockRouter.ResetOperationCounts()
 
-	// Enable simulated failure for RemovePort operation
-	env.MockRouter.SetSimulatedFailure("RemovePort", true)
+	// Enable simulated failure for ID-targeted delete operation
+	env.MockRouter.SetSimulatedFailure("DeletePortForwardByID", true)
 
 	// Reconcile deletion - should fail due to simulated failure
 	firstResult, err := env.Controller.Reconcile(ctx, ctrl.Request{
@@ -369,14 +371,14 @@ func TestReconcile_FailedCleanup(t *testing.T) {
 		t.Errorf("Expected no Requeue for missing service cleanup, got result: %+v", firstResult)
 	}
 
-	// Verify RemovePort was attempted
+	// Verify ID-targeted delete was attempted
 	ops := env.MockRouter.GetOperationCounts()
-	if count, exists := ops["RemovePort"]; !exists || count == 0 {
-		t.Errorf("Expected RemovePort to be attempted during cleanup, got: %v", ops)
+	if count, exists := ops["DeletePortForwardByID"]; !exists || count == 0 {
+		t.Errorf("Expected DeletePortForwardByID to be attempted during cleanup, got: %v", ops)
 	}
 
 	// Disable simulated failure
-	env.MockRouter.SetSimulatedFailure("RemovePort", false)
+	env.MockRouter.SetSimulatedFailure("DeletePortForwardByID", false)
 
 	// Reconcile again - should succeed
 	var result ctrl.Result
@@ -1740,7 +1742,42 @@ func TestReconcile_PortRemoval_ReusesPort(t *testing.T) {
 
 // TestReconcile_CompleteAnnotationRemoval tests removing entire port forwarding annotation
 func TestReconcile_CompleteAnnotationRemoval(t *testing.T) {
-	t.Skip("Skipping this test for now - complete annotation removal needs additional cleanup logic")
+	env := NewControllerTestEnv(t)
+	defer env.Cleanup()
+
+	ctx := context.Background()
+	service := env.CreateTestService("default", "annotation-removal",
+		map[string]string{config.FilterAnnotation: "18100:http"},
+		[]corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		"192.168.1.100")
+	if err := env.CreateService(ctx, service); err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+	if _, err := env.ReconcileServiceWithFinalizer(t, service); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	env.AssertRuleExistsByName(t, "default/annotation-removal:http")
+
+	current := &corev1.Service{}
+	key := types.NamespacedName{Namespace: "default", Name: "annotation-removal"}
+	if err := env.FakeClient.Get(ctx, key, current); err != nil {
+		t.Fatalf("get service: %v", err)
+	}
+	delete(current.Annotations, config.FilterAnnotation)
+	if err := env.UpdateService(ctx, current); err != nil {
+		t.Fatalf("remove annotation: %v", err)
+	}
+	if _, err := env.ReconcileService(current); err != nil {
+		t.Fatalf("reconcile after annotation removal: %v", err)
+	}
+	env.AssertRuleDoesNotExistByName(t, "default/annotation-removal:http")
+
+	if err := env.FakeClient.Get(ctx, key, current); err != nil {
+		t.Fatalf("get service: %v", err)
+	}
+	if controllerutil.ContainsFinalizer(current, config.FinalizerLabel) {
+		t.Fatalf("finalizer was not removed after annotation cleanup: %v", current.Finalizers)
+	}
 }
 
 // TestReconcile_SequentialPortUpdates tests multiple sequential port additions and removals
@@ -1934,6 +1971,18 @@ func TestFinalizerDeletion_RealScenario(t *testing.T) {
 	env := NewControllerTestEnv(t)
 	defer env.Cleanup()
 
+	env.MockRouter.AddPortForwardRule(unifi.PortForward{
+		ID:            "real-rule",
+		Name:          "default/test-service:http",
+		DstPort:       "8080",
+		FwdPort:       "80",
+		Fwd:           "192.168.1.100",
+		Proto:         "tcp",
+		Enabled:       true,
+		PfwdInterface: "wan",
+		Src:           "any",
+	})
+
 	// Create a service with finalizer that's marked for deletion
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1963,6 +2012,9 @@ func TestFinalizerDeletion_RealScenario(t *testing.T) {
 	if result.Requeue || result.RequeueAfter > 0 {
 		t.Fatalf("Expected no requeue, got: Requeue=%v, RequeueAfter=%v", result.Requeue, result.RequeueAfter)
 	}
+	if got := env.MockRouter.GetPortForwardCount(); got != 0 {
+		t.Fatalf("Expected router rule to be removed, %d remain", got)
+	}
 
 	// Get the updated service to check finalizer was removed
 	updatedService := &corev1.Service{}
@@ -1980,14 +2032,22 @@ func TestFinalizerDeletion_RealScenario(t *testing.T) {
 }
 
 func TestFinalizerDeletion_WithCleanupErrors(t *testing.T) {
-	// Create test environment
 	env := NewControllerTestEnv(t)
 	defer env.Cleanup()
 
-	// Configure mock router to fail cleanup
-	env.MockRouter.SetSimulatedFailure("RemovePort", true)
+	env.MockRouter.AddPortForwardRule(unifi.PortForward{
+		ID:            "stuck-rule",
+		Name:          "default/test-service:http",
+		DstPort:       "8080",
+		FwdPort:       "80",
+		Fwd:           "192.168.1.100",
+		Proto:         "tcp",
+		Enabled:       true,
+		PfwdInterface: "wan",
+		Src:           "any",
+	})
+	env.MockRouter.SetSimulatedFailure("DeletePortForwardByID", true)
 
-	// Create a service with finalizer that's marked for deletion
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "test-service",
@@ -1997,39 +2057,47 @@ func TestFinalizerDeletion_WithCleanupErrors(t *testing.T) {
 		},
 	}
 
-	// Add the service to the fake client
 	ctx := context.Background()
-	err := env.FakeClient.Create(ctx, service)
-	if err != nil {
+	if err := env.FakeClient.Create(ctx, service); err != nil {
 		t.Fatalf("Failed to create test service: %v", err)
 	}
 
-	// Test the finalizer cleanup with cleanup errors
 	result, err := env.Controller.handleFinalizerCleanup(ctx, service)
-
-	// Verify no error was returned (even though cleanup failed)
-	if err != nil {
-		t.Fatalf("Expected no error despite cleanup failure, got: %v", err)
+	if err == nil {
+		t.Fatal("Expected cleanup failure to be returned")
+	}
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("Expected retry backoff after cleanup failure, got %+v", result)
 	}
 
-	// Verify we're not requeuing (finalizer should still be removed)
+	updated := &corev1.Service{}
+	if err := env.FakeClient.Get(ctx, types.NamespacedName{Name: "test-service", Namespace: "default"}, updated); err != nil {
+		t.Fatalf("Failed to get service: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(updated, config.FinalizerLabel) {
+		t.Fatal("Finalizer was removed despite failed router cleanup")
+	}
+	if got := env.MockRouter.GetPortForwardCount(); got != 1 {
+		t.Fatalf("Router rule should remain while cleanup fails, count=%d", got)
+	}
+
+	env.MockRouter.SetSimulatedFailure("DeletePortForwardByID", false)
+	result, err = env.Controller.handleFinalizerCleanup(ctx, service)
+	if err != nil {
+		t.Fatalf("Retry cleanup failed: %v", err)
+	}
 	if result.Requeue || result.RequeueAfter > 0 {
-		t.Fatalf("Expected no requeue despite cleanup failure, got: Requeue=%v, RequeueAfter=%v", result.Requeue, result.RequeueAfter)
+		t.Fatalf("Expected no requeue after successful retry, got %+v", result)
 	}
-
-	// Get the updated service to check finalizer was removed
-	updatedService := &corev1.Service{}
-	err = env.FakeClient.Get(ctx, types.NamespacedName{Name: "test-service", Namespace: "default"}, updatedService)
-	if err != nil {
-		t.Fatalf("Failed to get updated service: %v", err)
+	if err := env.FakeClient.Get(ctx, types.NamespacedName{Name: "test-service", Namespace: "default"}, updated); err != nil {
+		t.Fatalf("Failed to get service after retry: %v", err)
 	}
-
-	// CRITICAL: Verify finalizer was removed even with cleanup errors
-	if controllerutil.ContainsFinalizer(updatedService, config.FinalizerLabel) {
-		t.Fatal("❌ FINALIZER WAS NOT REMOVED despite cleanup errors - this would cause kubectl delete to hang forever!")
+	if controllerutil.ContainsFinalizer(updated, config.FinalizerLabel) {
+		t.Fatal("Finalizer still present after successful cleanup retry")
 	}
-
-	t.Log("✅ Finalizer successfully removed even with cleanup errors - kubectl delete will not hang!")
+	if got := env.MockRouter.GetPortForwardCount(); got != 0 {
+		t.Fatalf("Router rule not removed after retry, count=%d", got)
+	}
 }
 
 // TestFinalizer_SimpleStaleObject tests the core for stale service objects
@@ -2600,4 +2668,107 @@ func TestReconcile_ControllerRestartExistingRules(t *testing.T) {
 	}
 
 	t.Log("✅ Controller restart with existing rules test passed")
+}
+
+func TestReconcile_InvalidAnnotationReturnsError(t *testing.T) {
+	env := NewControllerTestEnv(t)
+	defer env.Cleanup()
+
+	ctx := context.Background()
+	service := env.CreateTestService("default", "bad-annotation",
+		map[string]string{config.FilterAnnotation: "not-a-port:http"},
+		[]corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		"192.168.1.100")
+	if err := env.CreateService(ctx, service); err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+
+	result, err := env.ReconcileService(service)
+	if err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+	if !result.Requeue {
+		t.Fatalf("expected finalizer requeue, got %+v", result)
+	}
+	if _, err := env.ReconcileService(service); err == nil {
+		t.Fatal("expected invalid annotation error, got success")
+	}
+	if got := env.MockRouter.GetPortForwardCount(); got != 0 {
+		t.Fatalf("invalid annotation created %d rules", got)
+	}
+}
+
+func TestReconcile_TakesOwnershipOfConflictingManualRule(t *testing.T) {
+	env := NewControllerTestEnv(t)
+	defer env.Cleanup()
+
+	ctx := context.Background()
+	env.MockRouter.AddPortForwardRule(unifi.PortForward{
+		ID:            "manual-rule-id",
+		Name:          "manual-rule",
+		DstPort:       "8080",
+		FwdPort:       "80",
+		Fwd:           "192.168.1.50",
+		Proto:         "tcp",
+		Enabled:       true,
+		PfwdInterface: "wan",
+		Src:           "any",
+	})
+	service := env.CreateTestService("default", "conflict-service",
+		map[string]string{config.FilterAnnotation: "8080:http"},
+		[]corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		"192.168.1.100")
+	if err := env.CreateService(ctx, service); err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+	if _, err := env.ReconcileServiceWithFinalizer(t, service); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	rules := env.MockRouter.GetPortForwardRules()
+	if len(rules) != 1 {
+		t.Fatalf("expected one rule after takeover, got %d: %+v", len(rules), rules)
+	}
+	if rules[0].Name != "default/conflict-service:http" || rules[0].Fwd != "192.168.1.100" {
+		t.Fatalf("manual rule was not taken over: %+v", rules[0])
+	}
+}
+
+func TestReconcile_UnsupportedTypeCleansUpRulesAndFinalizer(t *testing.T) {
+	env := NewControllerTestEnv(t)
+	defer env.Cleanup()
+
+	ctx := context.Background()
+	service := env.CreateTestService("default", "type-change",
+		map[string]string{config.FilterAnnotation: "18200:http"},
+		[]corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		"192.168.1.100")
+	if err := env.CreateService(ctx, service); err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+	if _, err := env.ReconcileServiceWithFinalizer(t, service); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	env.AssertRuleExistsByName(t, "default/type-change:http")
+
+	current := &corev1.Service{}
+	key := types.NamespacedName{Namespace: "default", Name: "type-change"}
+	if err := env.FakeClient.Get(ctx, key, current); err != nil {
+		t.Fatalf("get service: %v", err)
+	}
+	current.Spec.Type = corev1.ServiceTypeClusterIP
+	current.Status.LoadBalancer.Ingress = nil
+	if err := env.UpdateService(ctx, current); err != nil {
+		t.Fatalf("update service: %v", err)
+	}
+	if _, err := env.ReconcileService(current); err != nil {
+		t.Fatalf("reconcile unsupported type: %v", err)
+	}
+	env.AssertRuleDoesNotExistByName(t, "default/type-change:http")
+	if err := env.FakeClient.Get(ctx, key, current); err != nil {
+		t.Fatalf("get service: %v", err)
+	}
+	if controllerutil.ContainsFinalizer(current, config.FinalizerLabel) {
+		t.Fatalf("finalizer left on unsupported service: %v", current.Finalizers)
+	}
 }

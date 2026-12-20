@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"unifi-port-forward/pkg/config"
-	"unifi-port-forward/pkg/helpers"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,7 +27,7 @@ func TestNewPeriodicReconciler(t *testing.T) {
 	eventPublisher := NewEventPublisher(nil, mockRecorder, scheme)
 
 	// Test creation
-	reconciler := NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, mockRecorder)
+	reconciler := NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, NewRouterMutationLock())
 
 	// Basic assertions
 	if reconciler == nil {
@@ -42,9 +41,6 @@ func TestNewPeriodicReconciler(t *testing.T) {
 	if reconciler.stopCh == nil {
 		t.Error("Expected stopCh to be initialized")
 	}
-	if reconciler.semaphore == nil {
-		t.Error("Expected semaphore to be initialized")
-	}
 }
 
 func TestPeriodicReconciler_shouldManageService(t *testing.T) {
@@ -54,7 +50,7 @@ func TestPeriodicReconciler_shouldManageService(t *testing.T) {
 	mockRecorder := record.NewFakeRecorder(10)
 	eventPublisher := NewEventPublisher(nil, mockRecorder, scheme)
 
-	reconciler := NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, mockRecorder)
+	reconciler := NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, NewRouterMutationLock())
 
 	tests := []struct {
 		name     string
@@ -112,29 +108,6 @@ func TestPeriodicReconciler_shouldManageService(t *testing.T) {
 	}
 }
 
-func TestParseIntField(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected int
-	}{
-		{"80", 80},
-		{"443", 443},
-		{"", 0},
-		{"invalid", 0},
-		{"-1", 0}, // ParseIntField returns 0 for invalid numbers
-		{"1000", 1000},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			result := helpers.ParseIntField(tt.input)
-			if result != tt.expected {
-				t.Errorf("Expected %d, got %d", tt.expected, result)
-			}
-		})
-	}
-}
-
 func TestPeriodicReconciler_StartStop(t *testing.T) {
 	// Test setup
 	scheme := runtime.NewScheme()
@@ -142,7 +115,7 @@ func TestPeriodicReconciler_StartStop(t *testing.T) {
 	mockRecorder := record.NewFakeRecorder(10)
 	eventPublisher := NewEventPublisher(nil, mockRecorder, scheme)
 
-	reconciler := NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, mockRecorder)
+	reconciler := NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, NewRouterMutationLock())
 
 	// Test that Stop() doesn't panic and clean up resources
 	defer func() {
@@ -168,7 +141,7 @@ func TestPeriodicReconciler_isSafeUpdate(t *testing.T) {
 	mockRecorder := record.NewFakeRecorder(10)
 	eventPublisher := NewEventPublisher(nil, mockRecorder, scheme)
 
-	_ = NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, mockRecorder)
+	_ = NewPeriodicReconciler(nil, scheme, nil, config, eventPublisher, NewRouterMutationLock())
 
 	tests := []struct {
 		mismatchType string
@@ -178,6 +151,7 @@ func TestPeriodicReconciler_isSafeUpdate(t *testing.T) {
 		{"ip", true},        // Safe update
 		{"enabled", true},   // Safe update
 		{"ownership", true}, // Safe update
+		{"source", true},    // Safe update
 		{"fwdport", false},  // Risky - needs delete+create
 		{"port", false},     // Risky - needs delete+create
 		{"protocol", false}, // Risky - needs delete+create

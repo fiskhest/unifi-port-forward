@@ -77,17 +77,20 @@ func (r *MockRouter) AddPort(ctx context.Context, config routers.PortConfig) err
 	}
 
 	// Convert to unifi.PortForward format for internal storage
+	src, srcLimited, srcLimitType := routers.SourceLimit(config.SrcIP)
 	pf := unifi.PortForward{
-		ID:            fmt.Sprintf("mock-id-%d", len(r.PortForwards)+1),
-		Name:          config.Name,
-		DestinationIP: "any",
-		DstPort:       config.DstPort.String(),
-		Fwd:           config.DstIP,
-		FwdPort:       config.FwdPort.String(),
-		Proto:         config.Protocol,
-		Enabled:       config.Enabled,
-		PfwdInterface: config.Interface,
-		Src:           config.SrcIP,
+		ID:                 fmt.Sprintf("mock-id-%d", len(r.PortForwards)+1),
+		Name:               config.Name,
+		DestinationIP:      "any",
+		DstPort:            config.DstPort.String(),
+		Fwd:                config.DstIP,
+		FwdPort:            config.FwdPort.String(),
+		Proto:              config.Protocol,
+		Enabled:            config.Enabled,
+		PfwdInterface:      config.Interface,
+		Src:                src,
+		SrcLimitingEnabled: srcLimited,
+		SrcLimitingType:    srcLimitType,
 	}
 
 	// Check if port already exists
@@ -158,17 +161,20 @@ func (r *MockRouter) UpdatePort(ctx context.Context, port ports.Spec, config rou
 	for i, pf := range r.PortForwards {
 		if ports.ParseOrEmpty(pf.DstPort).Equal(port) {
 			// Update existing rule (match by port only, since we might be changing IP)
+			src, srcLimited, srcLimitType := routers.SourceLimit(config.SrcIP)
 			r.PortForwards[i] = unifi.PortForward{
-				ID:            pf.ID,
-				Name:          config.Name,
-				DestinationIP: "any",
-				DstPort:       config.DstPort.String(),
-				Fwd:           config.DstIP,
-				FwdPort:       config.FwdPort.String(),
-				Proto:         config.Protocol,
-				Enabled:       config.Enabled,
-				PfwdInterface: config.Interface,
-				Src:           config.SrcIP,
+				ID:                 pf.ID,
+				Name:               config.Name,
+				DestinationIP:      "any",
+				DstPort:            config.DstPort.String(),
+				Fwd:                config.DstIP,
+				FwdPort:            config.FwdPort.String(),
+				Proto:              config.Protocol,
+				Enabled:            config.Enabled,
+				PfwdInterface:      config.Interface,
+				Src:                src,
+				SrcLimitingEnabled: srcLimited,
+				SrcLimitingType:    srcLimitType,
 			}
 			return nil
 		}
@@ -191,7 +197,8 @@ func (r *MockRouter) ListAllPortForwards(ctx context.Context) ([]*unifi.PortForw
 
 	result := make([]*unifi.PortForward, len(r.PortForwards))
 	for i := range r.PortForwards {
-		result[i] = &r.PortForwards[i]
+		pf := r.PortForwards[i]
+		result[i] = &pf
 	}
 	return result, nil
 }

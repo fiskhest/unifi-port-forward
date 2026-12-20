@@ -23,6 +23,11 @@ const (
 
 	// MaxSegments is UniFi's cap on comma-separated elements in dst_port/fwd_port.
 	MaxSegments = 15
+
+	// MaxExpandedPorts bounds how many individual router rules one port range
+	// may expand into. UniFi rejects multi-port forward specs, so offset ranges
+	// are expanded one rule per port; keep that bounded.
+	MaxExpandedPorts = 256
 )
 
 // Range is an inclusive port range. A single port is a Range with From == To.
@@ -227,6 +232,31 @@ func (s Spec) IsSinglePort() bool {
 
 // IsContiguous reports whether the spec is one unbroken run of ports.
 func (s Spec) IsContiguous() bool { return len(s.ranges) == 1 }
+
+// Singles returns the spec as single-port specs. A single-port spec returns
+// itself; multi-port ranges/lists return one spec per port in ascending order.
+func (s Spec) Singles() []Spec {
+	if s.IsEmpty() {
+		return nil
+	}
+	if s.Count() <= 1 {
+		return []Spec{s}
+	}
+	out := make([]Spec, 0, s.Count())
+	for _, port := range s.All() {
+		out = append(out, FromPort(port))
+	}
+	return out
+}
+
+// CheckExpandedSize rejects specs that would expand into too many router rules.
+func (s Spec) CheckExpandedSize() error {
+	if s.Count() > MaxExpandedPorts {
+		return fmt.Errorf("port spec %s covers %d ports; expanding it would create more than %d rules; use a smaller range or single port",
+			s, s.Count(), MaxExpandedPorts)
+	}
+	return nil
+}
 
 // Low is the lowest port in the spec, or 0 when the spec is empty. It is the
 // representative port used for logs, events and rule names.

@@ -1,16 +1,11 @@
 package controller
 
 import (
-	// "strings"
 	"testing"
-	// "time"
+
 	"github.com/filipowm/go-unifi/unifi"
 
-	"unifi-port-forward/pkg/ports"
-	"unifi-port-forward/pkg/routers"
-
 	corev1 "k8s.io/api/core/v1"
-	// metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestChangeDetection_Other(t *testing.T) {
@@ -168,48 +163,6 @@ func TestHasRelevantChanges_WithDeletionChanged(t *testing.T) {
 				t.Errorf("Expected HasRelevantChanges()=%v, got %v", tt.expectedResult, result)
 			}
 		})
-	}
-}
-
-func TestCollectRulesForService(t *testing.T) {
-	// Test collecting rules from port configurations
-	configs := []routers.PortConfig{
-		{
-			Name:     "default/webapp:http",
-			DstPort:  ports.FromPort(8080),
-			FwdPort:  ports.FromPort(80),
-			Protocol: "tcp",
-		},
-		{
-			Name:     "default/webapp:https",
-			DstPort:  ports.FromPort(8443),
-			FwdPort:  ports.FromPort(443),
-			Protocol: "tcp",
-		},
-		{
-			Name:     "default/webapp:db",
-			DstPort:  ports.FromPort(3306),
-			FwdPort:  ports.FromPort(3306),
-			Protocol: "tcp",
-		},
-	}
-
-	rules := collectRulesForService(configs)
-
-	if len(rules) != 3 {
-		t.Errorf("Expected 3 rules, got %d", len(rules))
-	}
-
-	expectedRules := []string{
-		"default/webapp:http",
-		"default/webapp:https",
-		"default/webapp:db",
-	}
-
-	for i, expected := range expectedRules {
-		if i >= len(rules) || rules[i] != expected {
-			t.Errorf("Expected rule %d to be '%s', got '%s'", i, expected, rules[i])
-		}
 	}
 }
 

@@ -3,12 +3,12 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"unifi-port-forward/pkg/api/v1alpha1"
 	"unifi-port-forward/pkg/destination"
 	"unifi-port-forward/pkg/ports"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -76,6 +76,43 @@ func matchingGatewayRequests(ctx context.Context, c client.Client, list client.O
 	return requests
 }
 
+func matchingServiceRequests(ctx context.Context, c client.Client, list client.ObjectList, service *corev1.Service) []reconcile.Request {
+	if err := c.List(ctx, list); err != nil {
+		return nil
+	}
+	objects, err := meta.ExtractList(list)
+	if err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for _, obj := range objects {
+		var (
+			namespace string
+			ref       *v1alpha1.ServiceReference
+			key       client.ObjectKey
+		)
+		switch rule := obj.(type) {
+		case *v1alpha1.NATPolicyRule:
+			namespace, ref, key = rule.Namespace, rule.Spec.ServiceRef, client.ObjectKeyFromObject(rule)
+		case *v1alpha1.PortForwardRule:
+			namespace, ref, key = rule.Namespace, rule.Spec.ServiceRef, client.ObjectKeyFromObject(rule)
+		default:
+			continue
+		}
+		if ref == nil {
+			continue
+		}
+		refNamespace := namespace
+		if ref.Namespace != nil {
+			refNamespace = *ref.Namespace
+		}
+		if ref.Name == service.Name && refNamespace == service.Namespace {
+			requests = append(requests, reconcile.Request{NamespacedName: key})
+		}
+	}
+	return requests
+}
+
 func resolveGatewayRef(ctx context.Context, c client.Client, ref *v1alpha1.GatewayReference, ruleNamespace string) (*gatewayv1.Gateway, destination.Destination, error) {
 	key := gatewayObjectKey(ruleNamespace, ref)
 	gateway := &gatewayv1.Gateway{}
@@ -93,33 +130,17 @@ func resolveGatewayRef(ctx context.Context, c client.Client, ref *v1alpha1.Gatew
 	return gateway, dest, nil
 }
 
-func listenerTransport(protocol gatewayv1.ProtocolType) (string, bool) {
-	switch strings.ToUpper(string(protocol)) {
-	case "HTTP", "HTTPS", "TLS", "TCP":
-		return protocolTCP, true
-	case "UDP":
-		return protocolUDP, true
-	default:
-		return "", false
-	}
-}
-
 // gatewayCoversPort reports whether the Gateway has a listener for transport
 // on port. Listeners sharing a port and transport are equivalent for
 // forwarding, regardless of hostname.
 func gatewayCoversPort(gateway *gatewayv1.Gateway, transport string, port int) bool {
-	for _, listener := range gateway.Spec.Listeners {
-		if mapped, ok := listenerTransport(listener.Protocol); ok && mapped == transport && int(listener.Port) == port {
-			return true
-		}
-	}
-	return false
+	return gatewayCoversPorts(gateway, transport, ports.FromPort(port))
 }
 
 func gatewayCoversPorts(gateway *gatewayv1.Gateway, transport string, wanted ports.Spec) bool {
 	covered := make(map[int]bool)
 	for _, listener := range gateway.Spec.Listeners {
-		mapped, ok := listenerTransport(listener.Protocol)
+		mapped, ok := gatewayTransport(string(listener.Protocol))
 		if !ok || mapped != transport {
 			continue
 		}

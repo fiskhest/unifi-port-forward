@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"unifi-port-forward/pkg/api/v1alpha1"
 	"unifi-port-forward/pkg/config"
 
 	corev1 "k8s.io/api/core/v1"
@@ -310,5 +311,32 @@ func TestPredicate_UpdateWithDeletion(t *testing.T) {
 					tt.shouldAcceptUpdate, result, tt.name)
 			}
 		})
+	}
+}
+
+func TestPortForwardRuleChangePredicate(t *testing.T) {
+	pred := PortForwardRuleChangePredicate{}
+	oldRule := &v1alpha1.PortForwardRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "rule", Namespace: "default", Generation: 1, ResourceVersion: "1"},
+	}
+
+	statusUpdate := oldRule.DeepCopy()
+	statusUpdate.ResourceVersion = "2"
+	statusUpdate.Status.Phase = v1alpha1.PhaseActive
+	if pred.Update(event.UpdateEvent{ObjectOld: oldRule, ObjectNew: statusUpdate}) {
+		t.Fatal("status-only update should not trigger reconcile")
+	}
+
+	specUpdate := oldRule.DeepCopy()
+	specUpdate.Generation = 2
+	if !pred.Update(event.UpdateEvent{ObjectOld: oldRule, ObjectNew: specUpdate}) {
+		t.Fatal("spec generation change should trigger reconcile")
+	}
+
+	deleting := oldRule.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	if !pred.Update(event.UpdateEvent{ObjectOld: oldRule, ObjectNew: deleting}) {
+		t.Fatal("deletion timestamp change should trigger reconcile")
 	}
 }

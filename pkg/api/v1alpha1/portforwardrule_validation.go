@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"strings"
+
+	"unifi-port-forward/pkg/config"
+	"unifi-port-forward/pkg/utils"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -60,7 +64,7 @@ func (r *PortForwardRule) validateSpec() field.ErrorList {
 
 	// Validate destination IP if specified
 	if r.Spec.DestinationIP != nil {
-		if ip := net.ParseIP(*r.Spec.DestinationIP); ip == nil {
+		if ip := net.ParseIP(*r.Spec.DestinationIP); ip == nil || ip.To4() == nil {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("destinationIP"),
 				*r.Spec.DestinationIP,
@@ -93,7 +97,7 @@ func (r *PortForwardRule) validateSpec() field.ErrorList {
 
 	// Validate source IP restriction if specified
 	if r.Spec.SourceIPRestriction != nil && *r.Spec.SourceIPRestriction != "" {
-		if ip := net.ParseIP(*r.Spec.SourceIPRestriction); ip == nil {
+		if ip := net.ParseIP(*r.Spec.SourceIPRestriction); ip == nil || ip.To4() == nil {
 			allErrs = append(allErrs, field.Invalid(
 				specPath.Child("sourceIPRestriction"),
 				*r.Spec.SourceIPRestriction,
@@ -289,39 +293,54 @@ func (r *PortForwardRule) ValidateCrossNamespacePortConflict(ctx context.Context
 		}
 
 		if existingPorts.Overlaps(externalPorts) &&
-			(existingRule.Spec.Protocol == r.Spec.Protocol || existingRule.Spec.Protocol == "both" || r.Spec.Protocol == "both") {
-
-			// Same namespace conflict = error
-			if existingRule.Namespace == r.Namespace {
-				allErrs = append(allErrs, field.Forbidden(
-					specPath.Child("externalPort"),
-					fmt.Sprintf("port %s conflicts with existing rule %s (%s) in same namespace", externalPorts, existingRule.Name, existingPorts),
-				))
-			}
+			portProtocolOverlaps(existingRule.Spec.Protocol, r.Spec.Protocol) {
+			allErrs = append(allErrs, field.Forbidden(
+				specPath.Child("externalPort"),
+				fmt.Sprintf("port %s conflicts with existing rule %s/%s (%s)", externalPorts, existingRule.Namespace, existingRule.Name, existingPorts),
+			))
 		}
+	}
 
-		// Check conflicts with existing Service annotations (backward compatibility)
-		var serviceList corev1.ServiceList
-		if err := client.List(ctx, &serviceList); err != nil {
-			return allErrs
+	var serviceList corev1.ServiceList
+	if err := client.List(ctx, &serviceList); err != nil {
+		return allErrs
+	}
+	for i := range serviceList.Items {
+		service := &serviceList.Items[i]
+		claims, err := utils.ExternalPortClaims(service, config.FilterAnnotation)
+		if err != nil {
+			continue
 		}
-
-		for _, service := range serviceList.Items {
-			if port, hasAnnotation := service.Annotations["port-forwarder.unifi.com/external-port"]; hasAnnotation {
-				if servicePort, protocol := parseServiceAnnotation(port); externalPorts.Contains(servicePort) &&
-					(protocol == r.Spec.Protocol || protocol == "both" || r.Spec.Protocol == "both") {
-
-					if service.Namespace == r.Namespace {
-						allErrs = append(allErrs, field.Forbidden(
-							specPath.Child("externalPort"),
-							fmt.Sprintf("port %d conflicts with existing Service annotation on %s/%s", servicePort, service.Namespace, service.Name),
-						))
-					}
-				}
+		for _, claim := range claims {
+			if !claim.Ports.Overlaps(externalPorts) || !portProtocolOverlaps(claim.Protocol, r.Spec.Protocol) {
+				continue
 			}
+			allErrs = append(allErrs, field.Forbidden(
+				specPath.Child("externalPort"),
+				fmt.Sprintf("port %s conflicts with existing Service %s/%s mapping (%s)", externalPorts, service.Namespace, service.Name, claim.Ports),
+			))
+			break
 		}
 	}
 	return allErrs
+}
+
+func portProtocolOverlaps(a, b string) bool {
+	a = strings.ToLower(strings.TrimSpace(a))
+	if a == "" {
+		a = "tcp"
+	}
+	b = strings.ToLower(strings.TrimSpace(b))
+	if b == "" {
+		b = "tcp"
+	}
+	if a == "both" {
+		return b == "tcp" || b == "udp" || b == "both"
+	}
+	if b == "both" {
+		return a == "tcp" || a == "udp"
+	}
+	return a == b
 }
 
 // ValidateServiceExists validates that the referenced service exists
@@ -384,18 +403,4 @@ func contains(slice []string, item string) bool {
 		}
 	}
 	return false
-}
-
-func parseServiceAnnotation(annotation string) (int, string) {
-	// Parse format like "80:tcp" or "8080"
-	port := 80
-	protocol := "tcp"
-
-	if n, err := fmt.Sscanf(annotation, "%d:%s", &port, &protocol); err != nil || n == 0 {
-		if n, err := fmt.Sscanf(annotation, "%d", &port); err != nil || n == 0 {
-			return 0, ""
-		}
-	}
-
-	return port, protocol
 }

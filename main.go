@@ -164,11 +164,13 @@ func runController(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to add gateway/v1 to scheme: %w", err)
 	}
 
+	routerMutations := controller.NewRouterMutationLock()
 	portforwardReconciler := &controller.PortForwardReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Router: router,
-		Config: &cfg,
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		Router:          router,
+		Config:          &cfg,
+		RouterMutations: routerMutations,
 	}
 
 	if err := portforwardReconciler.SetupWithManager(mgr); err != nil {
@@ -184,11 +186,12 @@ func runController(cmd *cobra.Command, args []string) error {
 		logger.Info("PortForwardRule CRD controller enabled")
 
 		ruleReconciler := &controller.PortForwardRuleReconciler{
-			Client:   mgr.GetClient(),
-			Scheme:   mgr.GetScheme(),
-			Router:   router,
-			Config:   &cfg,
-			Recorder: mgr.GetEventRecorderFor("portforwardrule-controller"),
+			Client:          mgr.GetClient(),
+			Scheme:          mgr.GetScheme(),
+			Router:          router,
+			Config:          &cfg,
+			Recorder:        mgr.GetEventRecorderFor("portforwardrule-controller"),
+			RouterMutations: routerMutations,
 		}
 
 		if err := ruleReconciler.SetupWithManager(mgr); err != nil {
@@ -201,11 +204,12 @@ func runController(cmd *cobra.Command, args []string) error {
 	if helpers.IsNATPolicyRuleCRDAvailable(context.Background(), ctrl.GetConfigOrDie(), mgr.GetScheme()) {
 		logger.Info("NATPolicyRule CRD controller enabled")
 		natReconciler := &controller.NATPolicyRuleReconciler{
-			Client:   mgr.GetClient(),
-			Scheme:   mgr.GetScheme(),
-			Router:   router,
-			Config:   &cfg,
-			Recorder: mgr.GetEventRecorderFor("natpolicyrule-controller"),
+			Client:          mgr.GetClient(),
+			Scheme:          mgr.GetScheme(),
+			Router:          router,
+			Config:          &cfg,
+			Recorder:        mgr.GetEventRecorderFor("natpolicyrule-controller"),
+			RouterMutations: routerMutations,
 		}
 		if err := natReconciler.SetupWithManager(mgr); err != nil {
 			return fmt.Errorf("failed to setup NATPolicyRule controller: %w", err)
@@ -215,11 +219,12 @@ func runController(cmd *cobra.Command, args []string) error {
 	}
 
 	gatewayReconciler := &controller.GatewayReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Router:   router,
-		Config:   &cfg,
-		Recorder: mgr.GetEventRecorderFor("gateway-controller"),
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		Router:          router,
+		Config:          &cfg,
+		Recorder:        mgr.GetEventRecorderFor("gateway-controller"),
+		RouterMutations: routerMutations,
 	}
 
 	if err := gatewayReconciler.SetupWithManager(mgr); err != nil {
@@ -233,7 +238,7 @@ func runController(cmd *cobra.Command, args []string) error {
 		router,
 		&cfg,
 		portforwardReconciler.EventPublisher,
-		portforwardReconciler.Recorder,
+		routerMutations,
 	)
 
 	go func() {
