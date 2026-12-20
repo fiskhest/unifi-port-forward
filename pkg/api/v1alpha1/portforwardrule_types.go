@@ -137,6 +137,11 @@ type GatewayReference struct {
 
 	// Namespace is the Gateway namespace (defaults to rule namespace)
 	Namespace *string `json:"namespace,omitempty"`
+
+	// Address optionally pins the destination IPv4 address, overriding the
+	// Gateway status address and the Gateway dst-ip annotation.
+	// +kubebuilder:validation:Format=ipv4
+	Address string `json:"address,omitempty"`
 }
 
 // GatewayStatus contains status information about the referenced Gateway

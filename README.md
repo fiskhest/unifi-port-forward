@@ -161,10 +161,11 @@ unknown name leaves the current policy in place and reports the error.
 
 `gatewayRef` is the preferred way to target a Gateway because it does not
 depend on Envoy Gateway's generated Service names or a hardcoded VIP. The
-Gateway address is the first valid IPv4 in `Gateway.status.addresses` order (or
-the Gateway's `unifi-port-forward.fiskhe.st/dst-ip` annotation); IPv6 and
-hostname entries are ignored, and multiple IPv4 addresses produce a warning in
-`status.gatewayStatus.message`. With a `NATPolicyRule`, listeners are matched on
+address resolves in this order: optional `gatewayRef.address` pin, the Gateway's
+`unifi-port-forward.fiskhe.st/dst-ip` annotation, then the first valid IPv4 in
+`Gateway.status.addresses` order. IPv6 and hostname entries are ignored, and
+multiple IPv4 addresses produce a warning in `status.gatewayStatus.message`
+when no rule-level pin is set. With a `NATPolicyRule`, listeners are matched on
 `destinationPort` when set, otherwise on `wanPort`; protocol and port are then
 inferred from those listeners unless explicitly set, and explicit values must
 still be backed by a matching listener. With a `PortForwardRule`, listener-based

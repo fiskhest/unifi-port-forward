@@ -234,6 +234,27 @@ func TestNATPolicyRuleGatewayRefMultipleIPv4Warning(t *testing.T) {
 	}
 }
 
+func TestNATPolicyRuleGatewayRefAddressPin(t *testing.T) {
+	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.50",
+		testListener("https", 443, gatewayv1.HTTPSProtocolType))
+	addrType := gatewayv1.IPAddressType
+	gw.Status.Addresses = append(gw.Status.Addresses, gatewayv1.GatewayStatusAddress{Type: &addrType, Value: "192.168.2.51"})
+	rule := newNATGatewayRule("web", "demo", "eg-shared", "infra", 443)
+	rule.Spec.GatewayRef.Address = "192.168.2.51"
+	env := newNATTestEnv(t, rule, gw)
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.NATPhaseActive || got.Status.ResolvedDestinationIP != "192.168.2.51" {
+		t.Fatalf("pinned address not applied: %+v", got.Status)
+	}
+	if got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Address != "192.168.2.51" || got.Status.GatewayStatus.Message != "" {
+		t.Fatalf("unexpected pinned gateway status: %+v", got.Status.GatewayStatus)
+	}
+}
+
 func TestNATPolicyRuleGatewayRefClearsStaleStatusAcrossModeSwitch(t *testing.T) {
 	rule := newNATRule()
 	rule.Spec.DestinationIP = nil

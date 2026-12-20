@@ -73,7 +73,7 @@ func resolveGatewayRef(ctx context.Context, c client.Client, ref *v1alpha1.Gatew
 		return nil, destination.Destination{}, gatewayTargetUnavailable("reading gateway %s/%s: %v", key.Namespace, key.Name, err)
 	}
 
-	dest, err := (&destination.Resolver{}).ForGateway(gateway)
+	dest, err := (&destination.Resolver{}).ForGatewayWithAddress(gateway, ref.Address)
 	if err != nil {
 		return nil, destination.Destination{}, gatewayTargetUnavailable("%v", err)
 	}

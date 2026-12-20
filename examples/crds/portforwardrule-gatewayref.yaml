@@ -14,6 +14,8 @@ spec:
   gatewayRef:
     name: eg-shared
     namespace: gateway-infra
+    # Optional IPv4 pin overriding Gateway status/annotation:
+    # address: 192.168.2.10
   enabled: true
   description: "Forward HTTP to the eg-shared Gateway"
   interface: "wan"

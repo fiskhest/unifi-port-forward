@@ -105,6 +105,12 @@ spec:
                   GatewayRef references a Gateway API Gateway for destination address
                   resolution. Mutually exclusive with ServiceRef and DestinationIP.
                 properties:
+                  address:
+                    description: |-
+                      Address optionally pins the destination IPv4 address, overriding the
+                      Gateway status address and the Gateway dst-ip annotation.
+                    format: ipv4
+                    type: string
                   name:
                     description: Name is the Gateway name (required)
                     type: string

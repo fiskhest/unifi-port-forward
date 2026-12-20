@@ -14,10 +14,23 @@ import (
 // Gateway.status.addresses is used, matching the order reported by the Gateway
 // controller. IPv6 and hostname entries are ignored.
 func (r *Resolver) ForGateway(gateway *gatewayv1.Gateway) (Destination, error) {
+	return r.ForGatewayWithAddress(gateway, "")
+}
+
+// ForGatewayWithAddress resolves the Gateway address with an optional rule-level
+// pin. A non-empty address overrides both the Gateway annotation and status.
+func (r *Resolver) ForGatewayWithAddress(gateway *gatewayv1.Gateway, address string) (Destination, error) {
 	if gateway == nil {
 		return Destination{}, fmt.Errorf("gateway is nil")
 	}
 	key := fmt.Sprintf("%s/%s", gateway.Namespace, gateway.Name)
+
+	if address != "" {
+		if !isIPv4(address) {
+			return Destination{}, fmt.Errorf("gateway %s pinned address %q is not a valid IPv4 address", key, address)
+		}
+		return Destination{IP: address, Source: SourceGatewayPin}, nil
+	}
 
 	if ip, ok := gateway.Annotations[IPAnnotation]; ok && ip != "" {
 		if !isIPv4(ip) {

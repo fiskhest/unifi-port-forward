@@ -36,6 +36,7 @@ const (
 	SourceLoadBalancer Source = "loadBalancer"
 	SourceNode         Source = "node"
 	SourceGateway      Source = "gateway"
+	SourceGatewayPin   Source = "gatewayRef"
 )
 
 // Destination is the resolved forwarding target for a Service or Gateway.

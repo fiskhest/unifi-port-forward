@@ -8,6 +8,7 @@ import (
 
 	"unifi-port-forward/pkg/api/v1alpha1"
 	"unifi-port-forward/pkg/config"
+	"unifi-port-forward/pkg/destination"
 	"unifi-port-forward/testutils"
 
 	corev1 "k8s.io/api/core/v1"
@@ -405,6 +406,29 @@ func TestPortForwardRuleGatewayRefMultipleIPv4WarningAndDefaultNamespace(t *test
 	rules := env.router.GetPortForwardRules()
 	if len(rules) != 1 || rules[0].Fwd != "192.168.2.60" {
 		t.Fatalf("expected first IPv4 selected: %+v", rules)
+	}
+}
+
+func TestPortForwardRuleGatewayRefAddressPin(t *testing.T) {
+	gw := gatewayWithStatus("eg-shared", "infra", "192.168.2.60",
+		testListener("http", 8080, gatewayv1.HTTPProtocolType))
+	addrType := gatewayv1.IPAddressType
+	gw.Status.Addresses = append(gw.Status.Addresses, gatewayv1.GatewayStatusAddress{Type: &addrType, Value: "192.168.2.61"})
+	gw.Annotations = map[string]string{destination.IPAnnotation: "10.0.0.9"}
+	rule := newPFRGatewayRule("web", "demo", "eg-shared", "infra", "8080")
+	rule.Spec.GatewayRef.Address = "192.168.2.61"
+	env := newPFRGatewayTestEnv(t, rule, gw)
+
+	got, err := env.reconcile(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PhaseActive || got.Status.GatewayStatus == nil || got.Status.GatewayStatus.Message != "" {
+		t.Fatalf("unexpected pinned status: %+v", got.Status)
+	}
+	rules := env.router.GetPortForwardRules()
+	if len(rules) != 1 || rules[0].Fwd != "192.168.2.61" {
+		t.Fatalf("pinned address did not override annotation/status: %+v", rules)
 	}
 }
 

@@ -58,6 +58,28 @@ func TestForGatewayRejectsInvalidAnnotation(t *testing.T) {
 	}
 }
 
+func TestForGatewayWithAddressPin(t *testing.T) {
+	gw := gatewayWithAddresses(addr("192.168.1.50", gatewayv1.IPAddressType))
+	gw.Annotations = map[string]string{IPAnnotation: "10.0.0.9"}
+
+	dest, err := (&Resolver{}).ForGatewayWithAddress(gw, "192.168.1.70")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dest.IP != "192.168.1.70" || dest.Source != SourceGatewayPin {
+		t.Fatalf("got %q from %q, want pinned address", dest.IP, dest.Source)
+	}
+	if dest.Warning != "" {
+		t.Fatalf("pinned address should not warn: %q", dest.Warning)
+	}
+
+	for _, bad := range []string{"not-an-ip", "2001:db8::1"} {
+		if _, err := (&Resolver{}).ForGatewayWithAddress(gw, bad); err == nil {
+			t.Fatalf("expected error for pinned address %q", bad)
+		}
+	}
+}
+
 func TestForGatewayAddressErrors(t *testing.T) {
 	cases := []struct {
 		name string

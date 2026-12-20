@@ -15,7 +15,7 @@ func TestPortForwardRuleGatewayRefValidation(t *testing.T) {
 			Protocol:       "tcp",
 			Priority:       100,
 			ConflictPolicy: "warn",
-			GatewayRef:     &GatewayReference{Name: "eg-shared", Namespace: &ns},
+			GatewayRef:     &GatewayReference{Name: "eg-shared", Namespace: &ns, Address: "192.168.1.70"},
 		}}
 	}
 	if errs := valid().ValidateCreate(); len(errs) != 0 {
@@ -33,6 +33,8 @@ func TestPortForwardRuleGatewayRefValidation(t *testing.T) {
 	}{
 		{"invalid gateway name", func(r *PortForwardRule) { r.Spec.GatewayRef.Name = "Bad_Name" }},
 		{"invalid gateway namespace", func(r *PortForwardRule) { bad := "Bad_NS"; r.Spec.GatewayRef.Namespace = &bad }},
+		{"invalid gateway address", func(r *PortForwardRule) { r.Spec.GatewayRef.Address = "not-an-ip" }},
+		{"ipv6 gateway address", func(r *PortForwardRule) { r.Spec.GatewayRef.Address = "2001:db8::1" }},
 		{"gateway and service", func(r *PortForwardRule) {
 			r.Spec.ServiceRef = &ServiceReference{Name: "web", Port: "http"}
 		}},
@@ -60,7 +62,7 @@ func TestNATPolicyRuleGatewayRefValidation(t *testing.T) {
 		r.Spec.DestinationIP = nil
 		r.Spec.DestinationPort = nil
 		r.Spec.Protocol = ""
-		r.Spec.GatewayRef = &GatewayReference{Name: "eg-shared", Namespace: &ns}
+		r.Spec.GatewayRef = &GatewayReference{Name: "eg-shared", Namespace: &ns, Address: "192.168.1.70"}
 		return r
 	}
 	if errs := ValidateNATPolicyRule(base()); len(errs) != 0 {
@@ -83,6 +85,8 @@ func TestNATPolicyRuleGatewayRefValidation(t *testing.T) {
 	}{
 		{"invalid gateway name", func(r *NATPolicyRule) { r.Spec.GatewayRef.Name = "Bad_Name" }},
 		{"invalid gateway namespace", func(r *NATPolicyRule) { bad := "Bad_NS"; r.Spec.GatewayRef.Namespace = &bad }},
+		{"invalid gateway address", func(r *NATPolicyRule) { r.Spec.GatewayRef.Address = "not-an-ip" }},
+		{"ipv6 gateway address", func(r *NATPolicyRule) { r.Spec.GatewayRef.Address = "2001:db8::1" }},
 		{"gateway and service", func(r *NATPolicyRule) {
 			r.Spec.ServiceRef = &ServiceReference{Name: "web", Port: "http"}
 		}},

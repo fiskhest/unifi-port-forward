@@ -150,6 +150,15 @@ func validateGatewayReference(ref *GatewayReference, path *field.Path) field.Err
 			"namespace must be a valid DNS name",
 		))
 	}
+	if ref.Address != "" {
+		if ip := net.ParseIP(ref.Address); ip == nil || ip.To4() == nil {
+			allErrs = append(allErrs, field.Invalid(
+				path.Child("address"),
+				ref.Address,
+				"must be a valid IPv4 address",
+			))
+		}
+	}
 	return allErrs
 }
 
