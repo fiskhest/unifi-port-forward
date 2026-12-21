@@ -1,10 +1,18 @@
 package v1alpha1
 
 import (
+	"context"
 	"testing"
 
+	"unifi-port-forward/pkg/config"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestExternalPortSpec(t *testing.T) {
@@ -128,34 +136,121 @@ func TestValidateCreateWithPortRanges(t *testing.T) {
 	}
 }
 
-func TestValidateCrossNamespaceConflictDetectsOverlap(t *testing.T) {
-	existing := PortForwardRule{
-		Spec: PortForwardRuleSpec{ExternalPort: intstr.FromString("8000-8100"), Protocol: "tcp"},
-	}
-	existing.Namespace = "default"
-	existing.Name = "existing"
-
-	overlapping := &PortForwardRule{
-		Spec: PortForwardRuleSpec{ExternalPort: intstr.FromInt32(8050), Protocol: "tcp"},
-	}
-	overlapping.Namespace = "default"
-	overlapping.Name = "overlapping"
-
-	existingPorts, err := existing.Spec.ExternalPortSpec()
-	if err != nil {
-		t.Fatalf("existing rule spec did not parse: %v", err)
-	}
-	overlappingPorts, err := overlapping.Spec.ExternalPortSpec()
-	if err != nil {
-		t.Fatalf("overlapping rule spec did not parse: %v", err)
-	}
-
-	if !existingPorts.Overlaps(overlappingPorts) {
-		t.Errorf("%s should overlap %s", existingPorts, overlappingPorts)
-	}
-}
-
 func strPortPtr(spec string) *intstr.IntOrString {
 	value := intstr.FromString(spec)
 	return &value
+}
+
+func TestValidateCrossNamespaceConflictChecksRulesAndServices(t *testing.T) {
+	ctx := context.Background()
+	rule := func(name, namespace, externalPort, protocol string) *PortForwardRule {
+		r := &PortForwardRule{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec: PortForwardRuleSpec{
+				ExternalPort: intstr.FromString(externalPort),
+				Protocol:     protocol,
+			},
+		}
+		return r
+	}
+	service := func(name, namespace, annotation, protocol string, port int32) *corev1.Service {
+		return &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   namespace,
+				Annotations: map[string]string{config.FilterAnnotation: annotation},
+			},
+			Spec: corev1.ServiceSpec{
+				Ports: []corev1.ServicePort{{Name: "port", Port: port, Protocol: corev1.Protocol(protocol)}},
+			},
+		}
+	}
+
+	tests := []struct {
+		name       string
+		rule       *PortForwardRule
+		objects    []client.Object
+		wantErrors int
+	}{
+		{
+			name:       "annotated service conflicts with no port forward rules present",
+			rule:       rule("new", "default", "8080", "tcp"),
+			objects:    []client.Object{service("web", "default", "8080:port", "TCP", 80)},
+			wantErrors: 1,
+		},
+		{
+			name:       "service range overlaps rule port",
+			rule:       rule("new", "default", "8050", "tcp"),
+			objects:    []client.Object{service("game", "default", "8000-8100:port", "TCP", 8000)},
+			wantErrors: 1,
+		},
+		{
+			name:       "service UDP does not conflict with TCP rule",
+			rule:       rule("new", "default", "53", "tcp"),
+			objects:    []client.Object{service("dns", "default", "53:port", "UDP", 53)},
+			wantErrors: 0,
+		},
+		{
+			name:       "protocol both overlaps service transport",
+			rule:       rule("new", "default", "53", "both"),
+			objects:    []client.Object{service("dns", "default", "53:port", "UDP", 53)},
+			wantErrors: 1,
+		},
+		{
+			name:       "cross namespace service conflicts",
+			rule:       rule("new", "default", "8080", "tcp"),
+			objects:    []client.Object{service("web", "other", "8080:port", "TCP", 80)},
+			wantErrors: 1,
+		},
+		{
+			name:       "legacy annotation is ignored",
+			rule:       rule("new", "default", "8080", "tcp"),
+			objects:    []client.Object{&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "default", Annotations: map[string]string{"port-forwarder.unifi.com/external-port": "8080"}}}},
+			wantErrors: 0,
+		},
+		{
+			name:       "existing port forward rule overlaps",
+			rule:       rule("new", "default", "8080", "tcp"),
+			objects:    []client.Object{rule("existing", "default", "8080", "tcp")},
+			wantErrors: 1,
+		},
+		{
+			name: "one service with two conflicting mappings reports once",
+			rule: rule("new", "default", "8080,9090", "tcp"),
+			objects: []client.Object{&corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "multi", Namespace: "default",
+					Annotations: map[string]string{config.FilterAnnotation: "8080:http,9090:https"},
+				},
+				Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+					{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP},
+					{Name: "https", Port: 443, Protocol: corev1.ProtocolTCP},
+				}},
+			}},
+			wantErrors: 1,
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).Build()
+			errs := tt.rule.ValidateCrossNamespacePortConflict(ctx, c)
+			if len(errs) != tt.wantErrors {
+				t.Fatalf("got %d errors, want %d: %v", len(errs), tt.wantErrors, errs)
+			}
+			for _, err := range errs {
+				if err.Type != field.ErrorTypeForbidden {
+					t.Errorf("error type = %s, want Forbidden", err.Type)
+				}
+			}
+		})
+	}
 }

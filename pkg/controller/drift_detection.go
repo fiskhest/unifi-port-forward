@@ -6,8 +6,6 @@ import (
 	"strings"
 
 	"github.com/filipowm/go-unifi/unifi"
-	"unifi-port-forward/pkg/config"
-	"unifi-port-forward/pkg/helpers"
 	"unifi-port-forward/pkg/ports"
 	"unifi-port-forward/pkg/routers"
 
@@ -34,13 +32,12 @@ type DriftAnalysis struct {
 type RuleMismatch struct {
 	Current      *unifi.PortForward
 	Desired      routers.PortConfig
-	MismatchType string // "name", "ip", "port", "protocol", "enabled", "ownership"
+	MismatchType string // "name", "source", "ip", "port", "protocol", "enabled", "ownership"
 }
 
 // DriftDetector analyzes drift between desired state and actual router state
 type DriftDetector struct {
 	client.Client
-	Router routers.Router
 }
 
 // AnalyzeAllServicesDrift performs drift analysis for all managed services
@@ -50,12 +47,17 @@ func (d *DriftDetector) AnalyzeAllServicesDrift(ctx context.Context, services []
 	var analyses []*DriftAnalysis
 
 	for _, service := range services {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		logger.V(1).Info("Analyzing drift for service", "service", fmt.Sprintf("%s/%s", service.Namespace, service.Name))
 
 		analysis, err := d.analyzeServiceDrift(ctx, service, allRouterRules)
 		if err != nil {
-			logger.Error(err, "Failed to analyze drift for service", "service", fmt.Sprintf("%s/%s", service.Namespace, service.Name))
-			return nil, fmt.Errorf("failed to analyze drift for service %s/%s: %w", service.Namespace, service.Name, err)
+			// One malformed or temporarily unresolvable Service must not disable
+			// drift correction for every other Service.
+			logger.Error(err, "Skipping drift analysis for service", "service", fmt.Sprintf("%s/%s", service.Namespace, service.Name))
+			continue
 		}
 
 		analyses = append(analyses, analysis)
@@ -66,50 +68,39 @@ func (d *DriftDetector) AnalyzeAllServicesDrift(ctx context.Context, services []
 
 // analyzeServiceDrift performs drift analysis for a single service
 func (d *DriftDetector) analyzeServiceDrift(ctx context.Context, service *corev1.Service, allRouterRules []*unifi.PortForward) (*DriftAnalysis, error) {
+	desiredRules, err := desiredPortConfigs(ctx, d.Client, service)
+	if err != nil {
+		return nil, fmt.Errorf("failed to calculate desired rules: %w", err)
+	}
+	return d.analyzeServiceDriftFromDesired(service, desiredRules, allRouterRules), nil
+}
+
+// analyzeServiceDriftFromDesired compares desired rules with a router snapshot.
+// It performs no Kubernetes or router calls and can run inside a transaction.
+func (d *DriftDetector) analyzeServiceDriftFromDesired(service *corev1.Service, desiredRules []routers.PortConfig, allRouterRules []*unifi.PortForward) *DriftAnalysis {
 	analysis := &DriftAnalysis{
 		ServiceName:  fmt.Sprintf("%s/%s", service.Namespace, service.Name),
 		Service:      service,
+		DesiredRules: desiredRules,
 		CurrentRules: []*unifi.PortForward{},
 		HasDrift:     false,
 	}
 
-	// 1. Get desired rules for this service
-	desiredRules, err := d.calculateDesiredRulesForService(ctx, service)
-	if err != nil {
-		return nil, fmt.Errorf("failed to calculate desired rules: %w", err)
-	}
-	analysis.DesiredRules = desiredRules
-
-	// 2. Filter current router rules to only those belonging to this service
+	// Filter current router rules to only those belonging to this service
 	for _, rule := range allRouterRules {
-		if strings.HasPrefix(rule.Name, analysis.ServiceName+":") {
+		if ruleBelongsToService(rule.Name, analysis.Service) {
 			analysis.CurrentRules = append(analysis.CurrentRules, rule)
 		}
 	}
 
-	// 3. Find rules that match our desired port+protocol but have different names (aggressive ownership)
+	// Find rules that match our desired port+protocol but have different names (aggressive ownership)
 	processedRules := d.findMatchingRulesByPortAndProtocol(analysis, allRouterRules)
 
-	// 4. Analyze differences between desired and current rules
+	// Analyze differences between desired and current rules
 	// Skip rules already processed in findMatchingRulesByPortAndProtocol to avoid duplicate classifications
 	d.analyzeDesiredVsCurrent(analysis, processedRules)
 
-	return analysis, nil
-}
-
-// calculateDesiredRulesForService calculates desired port configurations for a service
-func (d *DriftDetector) calculateDesiredRulesForService(ctx context.Context, service *corev1.Service) ([]routers.PortConfig, error) {
-	dest, err := resolveServiceDestination(ctx, d.Client, service)
-	if err != nil {
-		return nil, err
-	}
-
-	portConfigs, err := helpers.GetPortConfigs(service, dest.IP, config.FilterAnnotation)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get port configurations: %w", err)
-	}
-
-	return portConfigs, nil
+	return analysis
 }
 
 // findMatchingRulesByPortAndProtocol finds router rules that match desired port+protocol
@@ -118,99 +109,55 @@ func (d *DriftDetector) calculateDesiredRulesForService(ctx context.Context, ser
 func (d *DriftDetector) findMatchingRulesByPortAndProtocol(analysis *DriftAnalysis, allRouterRules []*unifi.PortForward) map[string]bool {
 	processedRules := make(map[string]bool)
 
-	// Build two maps for comprehensive rule matching:
-	// 1. exactMatchMap: by dstPort+fwdPort+protocol for exact matches
-	// 2. dstPortOnlyMap: by dstPort+protocol for detecting FwdPort mismatches
 	exactMatchMap := make(map[string]*unifi.PortForward)
-	dstPortOnlyMap := make(map[string][]*unifi.PortForward) // one dstPort can have multiple rules with different fwdPorts
+	dstPortOnlyMap := make(map[string][]*unifi.PortForward)
 
 	for _, rule := range allRouterRules {
-		dstPort := ports.ParseOrEmpty(rule.DstPort)
 		exactMatchMap[rulePortKey(rule)] = rule
 
-		dstPortOnlyKey := fmt.Sprintf("%s-%s", dstPort, rule.Proto)
+		dstPortOnlyKey := fmt.Sprintf("%s-%s", ports.ParseOrEmpty(rule.DstPort), strings.ToLower(rule.Proto))
 		dstPortOnlyMap[dstPortOnlyKey] = append(dstPortOnlyMap[dstPortOnlyKey], rule)
 	}
 
-	// Check each desired rule for potential ownership conflicts
+	recordMismatch := func(existingRule *unifi.PortForward, desiredRule routers.PortConfig, mismatchType string) {
+		analysis.WrongRules = append(analysis.WrongRules, RuleMismatch{
+			Current:      existingRule,
+			Desired:      desiredRule,
+			MismatchType: mismatchType,
+		})
+		analysis.HasDrift = true
+		if existingRule.ID != "" {
+			processedRules[existingRule.ID] = true
+		}
+	}
+
+	mismatchType := func(existingRule *unifi.PortForward, desiredRule routers.PortConfig) string {
+		if !ruleBelongsToService(existingRule.Name, analysis.Service) {
+			return "ownership"
+		}
+		return routerRuleMismatch(existingRule, desiredRule)
+	}
+
 	for _, desiredRule := range analysis.DesiredRules {
 		exactKey := portKey(desiredRule.DstPort, desiredRule.FwdPort, desiredRule.Protocol)
-		dstPortOnlyKey := fmt.Sprintf("%s-%s", desiredRule.DstPort, desiredRule.Protocol)
+		dstPortOnlyKey := fmt.Sprintf("%s-%s", desiredRule.DstPort, strings.ToLower(desiredRule.Protocol))
 
-		// First check for exact match (full dstPort+fwdPort+protocol match)
 		if existingRule, exists := exactMatchMap[exactKey]; exists {
-			// Found exact match - check if we need to take ownership
-			shouldTakeOwnership := false
-			mismatchType := ""
-
-			if !strings.HasPrefix(existingRule.Name, analysis.ServiceName+":") {
-				shouldTakeOwnership = true
-				mismatchType = "ownership"
-			} else if existingRule.Name != desiredRule.Name {
-				shouldTakeOwnership = true
-				mismatchType = "name"
-			} else if existingRule.Fwd != desiredRule.DstIP {
-				shouldTakeOwnership = true
-				mismatchType = "ip"
-			} else if existingRule.Enabled != desiredRule.Enabled {
-				shouldTakeOwnership = true
-				mismatchType = "enabled"
+			if mismatch := mismatchType(existingRule, desiredRule); mismatch != "" {
+				recordMismatch(existingRule, desiredRule, mismatch)
 			}
+			continue
+		}
 
-			if shouldTakeOwnership {
-				analysis.WrongRules = append(analysis.WrongRules, RuleMismatch{
-					Current:      existingRule,
-					Desired:      desiredRule,
-					MismatchType: mismatchType,
-				})
-				analysis.HasDrift = true
-
-				// Mark this rule as processed to avoid duplicate classification
-				if existingRule.ID != "" {
-					processedRules[existingRule.ID] = true
-				}
+		for _, existingRule := range dstPortOnlyMap[dstPortOnlyKey] {
+			mismatch := mismatchType(existingRule, desiredRule)
+			if mismatch == "fwdport" {
+				// A different FwdPort is handled as Delete + Create rather than
+				// an in-place update.
+				continue
 			}
-		} else {
-			// No exact match found - check if there are rules with same dstPort+protocol but different fwdPort
-			if matchingRules, exists := dstPortOnlyMap[dstPortOnlyKey]; exists {
-				for _, existingRule := range matchingRules {
-					// This rule matches dstPort+protocol but has different fwdPort
-					// This is the case where user manually changed FwdPort on router
-					shouldTakeOwnership := false
-					mismatchType := ""
-
-					if !strings.HasPrefix(existingRule.Name, analysis.ServiceName+":") {
-						shouldTakeOwnership = true
-						mismatchType = "ownership"
-					} else if existingRule.Name != desiredRule.Name {
-						shouldTakeOwnership = true
-						mismatchType = "name"
-					} else if existingRule.Fwd != desiredRule.DstIP {
-						shouldTakeOwnership = true
-						mismatchType = "ip"
-					} else if existingRule.Enabled != desiredRule.Enabled {
-						shouldTakeOwnership = true
-						mismatchType = "enabled"
-					} else if !ports.ParseOrEmpty(existingRule.FwdPort).Equal(desiredRule.FwdPort) {
-						// FwdPort mismatch - don't classify as WrongRule, let it be handled as Extra+Missing
-						// This allows proper DELETE+CREATE flow instead of WrongRule processing
-						continue
-					}
-
-					if shouldTakeOwnership {
-						analysis.WrongRules = append(analysis.WrongRules, RuleMismatch{
-							Current:      existingRule,
-							Desired:      desiredRule,
-							MismatchType: mismatchType,
-						})
-						analysis.HasDrift = true
-
-						// Mark this rule as processed to avoid duplicate classification
-						if existingRule.ID != "" {
-							processedRules[existingRule.ID] = true
-						}
-					}
-				}
+			if mismatch != "" {
+				recordMismatch(existingRule, desiredRule, mismatch)
 			}
 		}
 	}

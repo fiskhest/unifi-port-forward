@@ -60,7 +60,11 @@ spec:
             properties:
               conflictPolicy:
                 default: warn
-                description: ConflictPolicy determines how to handle port conflicts
+                description: |-
+                  ConflictPolicy determines how to handle port conflicts.
+                  warn records conflicts, emits a warning event and refuses to apply;
+                  error records conflicts and fails without an event;
+                  ignore skips the pre-check and lets router reconciliation decide.
                 enum:
                 - warn
                 - error

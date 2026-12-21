@@ -47,11 +47,12 @@ func newPFRGatewayTestEnv(t *testing.T, objects ...client.Object) *pfrGatewayTes
 	router := testutils.NewMockRouter()
 	return &pfrGatewayTestEnv{
 		reconciler: &PortForwardRuleReconciler{
-			Client:   c,
-			Scheme:   scheme,
-			Router:   router,
-			Config:   &config.Config{SyncInterval: 5 * 60 * 1e9},
-			Recorder: &record.FakeRecorder{},
+			Client:          c,
+			Scheme:          scheme,
+			Router:          router,
+			Config:          &config.Config{SyncInterval: 5 * 60 * 1e9},
+			Recorder:        &record.FakeRecorder{},
+			RouterMutations: NewRouterMutationLock(),
 		},
 		router: router,
 		client: c,
@@ -196,11 +197,16 @@ func TestPortForwardRuleGatewayRefDerivedPortList(t *testing.T) {
 		t.Fatalf("phase = %q: %+v", got.Status.Phase, got.Status.Conditions)
 	}
 	rules := env.router.GetPortForwardRules()
-	if len(rules) != 1 ||
-		rules[0].DstPort != "80,443" ||
-		rules[0].FwdPort != "80,443" ||
-		rules[0].Fwd != "192.168.2.60" {
-		t.Fatalf("unexpected derived port list rule: %+v", rules)
+	if len(rules) != 2 {
+		t.Fatalf("expected 2 per-port rules, got %d: %+v", len(rules), rules)
+	}
+	for i, port := range []string{"80", "443"} {
+		if rules[i].DstPort != port || rules[i].FwdPort != port || rules[i].Fwd != "192.168.2.60" {
+			t.Errorf("rule %d = %+v, want dst/fwd %s -> 192.168.2.60", i, rules[i], port)
+		}
+		if want := "portforwardrule/demo/web:" + port; rules[i].Name != want {
+			t.Errorf("rule %d name = %q, want %q", i, rules[i].Name, want)
+		}
 	}
 }
 

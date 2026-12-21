@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"fmt"
 	"net"
+	"strconv"
 
 	"unifi-port-forward/pkg/natpolicy"
 
@@ -106,12 +107,9 @@ func ValidateNATPolicyRule(rule *NATPolicyRule) field.ErrorList {
 }
 
 func parseServicePortNumber(value string) (int32, error) {
-	var port int32
-	if _, err := fmt.Sscanf(value, "%d", &port); err != nil || fmt.Sprintf("%d", port) != value {
-		return 0, fmt.Errorf("%q is not a numeric port", value)
+	port, err := strconv.ParseInt(value, 10, 32)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("%q is not a valid numeric port", value)
 	}
-	if port < 1 || port > 65535 {
-		return 0, fmt.Errorf("port %d out of range", port)
-	}
-	return port, nil
+	return int32(port), nil
 }

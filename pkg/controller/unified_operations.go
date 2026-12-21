@@ -2,10 +2,10 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
-	"unifi-port-forward/pkg/config"
 	"unifi-port-forward/pkg/helpers"
 	"unifi-port-forward/pkg/ports"
 	"unifi-port-forward/pkg/routers"
@@ -15,8 +15,13 @@ import (
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// determineMismatchType identifies the type of mismatch between existing and desired rules
-func determineMismatchType(existingRule *unifi.PortForward, desiredConfig routers.PortConfig, changeContext *ChangeContext) string {
+// routerRuleMismatch classifies how an existing router rule differs from a
+// desired configuration. Risky changes require delete+recreate; safe changes
+// can be updated in place.
+func routerRuleMismatch(existingRule *unifi.PortForward, desiredConfig routers.PortConfig) string {
+	if existingRule == nil {
+		return "missing"
+	}
 	// Check for risky changes first (delete-then-recreate)
 	if !ports.ParseOrEmpty(existingRule.FwdPort).Equal(desiredConfig.FwdPort) {
 		return "fwdport"
@@ -24,13 +29,12 @@ func determineMismatchType(existingRule *unifi.PortForward, desiredConfig router
 	if !ports.ParseOrEmpty(existingRule.DstPort).Equal(desiredConfig.DstPort) {
 		return "port"
 	}
-	if existingRule.Proto != desiredConfig.Protocol {
+	if !strings.EqualFold(existingRule.Proto, desiredConfig.Protocol) {
 		return "protocol"
 	}
 
 	// Check for safe changes (direct update)
-	// Detect IP change directly in addition to context flag
-	if changeContext.IPChanged || existingRule.Fwd != desiredConfig.DstIP {
+	if existingRule.Fwd != desiredConfig.DstIP {
 		return "ip"
 	}
 	if existingRule.Name != desiredConfig.Name {
@@ -39,8 +43,25 @@ func determineMismatchType(existingRule *unifi.PortForward, desiredConfig router
 	if existingRule.Enabled != desiredConfig.Enabled {
 		return "enabled"
 	}
+	if routers.PortForwardSourceIP(existingRule) != routers.NormalizeSourceIP(desiredConfig.SrcIP) {
+		return "source"
+	}
+	if existingRule.PfwdInterface != "" && desiredConfig.Interface != "" &&
+		!strings.EqualFold(existingRule.PfwdInterface, desiredConfig.Interface) {
+		return "interface"
+	}
+	return ""
+}
 
-	return "" // No mismatch
+// determineMismatchType identifies the type of mismatch between existing and desired rules
+func determineMismatchType(existingRule *unifi.PortForward, desiredConfig routers.PortConfig, changeContext *ChangeContext) string {
+	if mismatch := routerRuleMismatch(existingRule, desiredConfig); mismatch != "" {
+		return mismatch
+	}
+	if changeContext != nil && changeContext.IPChanged {
+		return "ip"
+	}
+	return ""
 }
 
 // isSafeUpdate determines if a mismatch type can be safely updated in-place
@@ -50,6 +71,8 @@ func isSafeUpdate(mismatchType string) bool {
 		"ip":        true,
 		"enabled":   true,
 		"ownership": true,
+		"source":    true,
+		"interface": true,
 	}
 	return safeTypes[mismatchType]
 }
@@ -98,7 +121,7 @@ func configFromRule(rule *unifi.PortForward) routers.PortConfig {
 		Protocol:  rule.Proto,
 		Enabled:   rule.Enabled,
 		Interface: rule.PfwdInterface,
-		SrcIP:     rule.Src,
+		SrcIP:     routers.PortForwardSourceIP(rule),
 	}
 }
 
@@ -152,34 +175,21 @@ func (r *PortForwardReconciler) calculateDelta(currentRules []*unifi.PortForward
 
 	// Detect conflicts with existing manual rules first
 	conflictOperations := r.detectPortConflicts(currentRules, desiredConfigs, service)
+	operations = append(operations, conflictOperations...)
 
-	// Validate conflict operations before adding them - remove any that might fail
-	validConflictOperations := r.validateConflictOperations(conflictOperations, currentRules)
-	operations = append(operations, validConflictOperations...)
-
-	// Track ports that are already being handled by conflict operations
-	// This prevents generating duplicate CREATE operations for ports that will be updated
 	conflictPorts := make(map[string]bool)
 	for _, op := range conflictOperations {
 		conflictPorts[portKey(op.Config.DstPort, op.Config.FwdPort, op.Config.Protocol)] = true
 	}
 
-	// Build maps for efficient lookup
-	// Create map of desired port configurations using dstPort-fwdPort-protocol as key
-	// This key format ensures uniqueness for port forward rules and matches router state format
 	desiredMap := make(map[string]routers.PortConfig)
 	for _, config := range desiredConfigs {
 		desiredMap[portKey(config.DstPort, config.FwdPort, config.Protocol)] = config
 	}
 
-	// Build map of current rules using same key format
-	// If port keys don't match, it means port numbers changed = CREATE + DELETE
-	// If port keys match but properties differ, it's UPDATE
-	currentMap := make(map[string]*unifi.PortForward) // portKey -> existing rule
+	currentMap := make(map[string]*unifi.PortForward)
 	for _, rule := range currentRules {
-		if helpers.RuleBelongsToService(rule.Name, service.Namespace, service.Name) {
-			// Use same key format as desiredMap for proper comparison
-			// This ensures we can accurately compare desired vs current router state
+		if ruleBelongsToService(rule.Name, service) {
 			currentMap[rulePortKey(rule)] = rule
 		}
 	}
@@ -196,8 +206,14 @@ func (r *PortForwardReconciler) calculateDelta(currentRules []*unifi.PortForward
 		}
 	}
 
-	// Find creations and updates
-	for key, desiredConfig := range desiredMap {
+	// Find creations and updates in desired order so rule application is deterministic.
+	seenDesired := make(map[string]bool)
+	for _, desiredConfig := range desiredConfigs {
+		key := portKey(desiredConfig.DstPort, desiredConfig.FwdPort, desiredConfig.Protocol)
+		if seenDesired[key] {
+			continue
+		}
+		seenDesired[key] = true
 		// Skip ports that are already being handled by conflict operations
 		// This prevents duplicate CREATE operations for ports that will be updated via conflict resolution
 		if conflictPorts[key] {
@@ -248,8 +264,20 @@ func (r *PortForwardReconciler) calculateDelta(currentRules []*unifi.PortForward
 	return operations
 }
 
-// executeOperations executes port operations with proper error handling and rollback
+// executeOperations runs operations as a router mutation transaction.
 func (r *PortForwardReconciler) executeOperations(ctx context.Context, operations []PortOperation) (*OperationResult, error) {
+	result := &OperationResult{}
+	err := r.RouterMutations.Do(ctx, func() error {
+		var execErr error
+		result, execErr = r.executeOperationsLocked(ctx, operations)
+		return execErr
+	})
+	return result, err
+}
+
+// executeOperationsLocked executes port operations with proper error handling
+// and rollback. The caller must hold the router mutation transaction.
+func (r *PortForwardReconciler) executeOperationsLocked(ctx context.Context, operations []PortOperation) (*OperationResult, error) {
 	logger := ctrllog.FromContext(ctx)
 	result := &OperationResult{}
 	var completedOperations []PortOperation
@@ -286,11 +314,9 @@ func (r *PortForwardReconciler) executeOperations(ctx context.Context, operation
 				result.Updated = append(result.Updated, op.Config)
 			}
 		case OpDelete:
-			err = r.Router.RemovePort(ctx, op.Config)
+			err = r.removeRouterRule(ctx, op)
 			if err == nil {
 				result.Deleted = append(result.Deleted, op.Config)
-				// Clean up port tracking to free the port for reuse
-				helpers.UnmarkPortUsed(op.Config.DstPort)
 			}
 		}
 
@@ -306,10 +332,10 @@ func (r *PortForwardReconciler) executeOperations(ctx context.Context, operation
 			if rollbackErr != nil {
 				logger.Error(rollbackErr, "Rollback also failed",
 					"completed_count", len(completedOperations))
-				return result, fmt.Errorf("operation failed: %v, rollback also failed: %v", err, rollbackErr)
+				return result, fmt.Errorf("operation failed: %w, rollback also failed: %w", err, rollbackErr)
 			}
 
-			return result, fmt.Errorf("operation failed: %v", err)
+			return result, fmt.Errorf("operation failed: %w", err)
 		} else {
 			completedOperations = append(completedOperations, op)
 			logger.Info("Operation completed successfully",
@@ -325,11 +351,21 @@ func (r *PortForwardReconciler) executeOperations(ctx context.Context, operation
 	return result, nil
 }
 
+// removeRouterRule deletes by rule ID when known, falling back to the legacy
+// port+protocol lookup for synthesized operations.
+func (r *PortForwardReconciler) removeRouterRule(ctx context.Context, op PortOperation) error {
+	if op.ExistingRule != nil && op.ExistingRule.ID != "" {
+		return r.Router.DeletePortForwardByID(ctx, op.ExistingRule.ID)
+	}
+	return r.Router.RemovePort(ctx, op.Config)
+}
+
 // rollbackOperations attempts to rollback completed operations
 func (r *PortForwardReconciler) rollbackOperations(ctx context.Context, operations []PortOperation) error {
 	ctrllog.FromContext(ctx).Info("Rolling back completed operations",
 		"operation_count", len(operations))
 
+	var errs []error
 	// Rollback in reverse order
 	for i := len(operations) - 1; i >= 0; i-- {
 		op := operations[i]
@@ -337,7 +373,7 @@ func (r *PortForwardReconciler) rollbackOperations(ctx context.Context, operatio
 		var err error
 		switch op.Type {
 		case OpCreate:
-			// Created operation -> rollback by deleting
+			// Created operation -> rollback by deleting (no ID is recorded for creates)
 			err = r.Router.RemovePort(ctx, op.Config)
 		case OpUpdate:
 			// Updated operation -> rollback by updating back
@@ -346,33 +382,32 @@ func (r *PortForwardReconciler) rollbackOperations(ctx context.Context, operatio
 				err = r.Router.UpdatePort(ctx, op.Config.DstPort, rollbackConfig)
 				// If UpdatePort fails with "not found", convert to CREATE instead
 				if err != nil && strings.Contains(err.Error(), "not found") {
-					// Try to create the rule instead of updating
-					createConfig := routers.PortConfig{
-						Name:      op.Config.Name,
-						DstPort:   op.Config.DstPort,
-						FwdPort:   op.Config.FwdPort,
-						DstIP:     op.Config.DstIP,
-						Protocol:  op.Config.Protocol,
-						Enabled:   op.Config.Enabled,
-						Interface: "wan", // Use default interface
-						SrcIP:     "any", // Use default source
-					}
-					err = r.Router.AddPort(ctx, createConfig)
+					err = r.Router.AddPort(ctx, rollbackConfig)
 				}
 			}
 		case OpDelete:
 			// Deleted operation -> rollback by creating
 			err = r.Router.AddPort(ctx, op.Config)
+			if err == nil {
+				serviceKey := helpers.ExtractServiceKeyFromRuleName(op.Config.Name)
+				if serviceKey != "" {
+					if reserveErr := helpers.ReservePorts([]routers.PortConfig{op.Config}, serviceKey); reserveErr != nil {
+						logger := ctrllog.FromContext(ctx)
+						logger.Error(reserveErr, "Failed to restore port tracking during rollback",
+							"operation", op.String())
+					}
+				}
+			}
 		}
 
 		if err != nil {
-			logger := ctrllog.FromContext(ctx)
-			logger.Error(err, "Rollback operation failed",
+			ctrllog.FromContext(ctx).Error(err, "Rollback operation failed",
 				"operation", op.String())
+			errs = append(errs, fmt.Errorf("rollback %s: %w", op.String(), err))
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // executeCleanupOperations executes cleanup operations with proper error handling and rollback
@@ -399,11 +434,9 @@ func (r *PortForwardReconciler) executeCleanupOperations(ctx context.Context, op
 
 		switch op.Type {
 		case OpDelete:
-			err = r.Router.RemovePort(ctx, op.Config)
+			err = r.removeRouterRule(ctx, op)
 			if err == nil {
 				result.Deleted = append(result.Deleted, op.Config)
-				// Clean up port tracking to free the port for reuse
-				helpers.UnmarkPortUsed(op.Config.DstPort)
 			}
 		}
 
@@ -419,9 +452,9 @@ func (r *PortForwardReconciler) executeCleanupOperations(ctx context.Context, op
 			if rollbackErr != nil {
 				logger.Error(rollbackErr, "Cleanup rollback also failed",
 					"completed_count", len(completedOperations))
-				return result, fmt.Errorf("cleanup operation failed: %v, cleanup rollback also failed: %v", err, rollbackErr)
+				return result, fmt.Errorf("cleanup operation failed: %w, cleanup rollback also failed: %w", err, rollbackErr)
 			}
-			return result, fmt.Errorf("cleanup operation failed: %v", err)
+			return result, fmt.Errorf("cleanup operation failed: %w", err)
 		} else {
 			completedOperations = append(completedOperations, op)
 			logger.Info("Operation completed successfully", "operation", op)
@@ -440,37 +473,20 @@ func (r *PortForwardReconciler) rollbackCleanupOperations(ctx context.Context, o
 	ctrllog.FromContext(ctx).Info("Rolling back completed cleanup operations",
 		"operation_count", len(operations))
 
+	var errs []error
 	// Rollback in reverse order
 	for i := len(operations) - 1; i >= 0; i-- {
 		op := operations[i]
 
 		// Cleanup operations are DELETE operations, so rollback is CREATE
-		err := r.Router.AddPort(ctx, op.Config)
-
-		if err != nil {
-			logger := ctrllog.FromContext(ctx)
-			logger.Error(err, "Cleanup rollback operation failed",
+		if err := r.Router.AddPort(ctx, op.Config); err != nil {
+			ctrllog.FromContext(ctx).Error(err, "Cleanup rollback operation failed",
 				"operation", op.String())
+			errs = append(errs, fmt.Errorf("rollback %s: %w", op.String(), err))
 		}
 	}
 
-	return nil
-}
-
-// calculateDesiredState generates the desired port configurations for a service
-func (r *PortForwardReconciler) calculateDesiredState(ctx context.Context, service *corev1.Service) ([]routers.PortConfig, error) {
-	dest, err := resolveServiceDestination(ctx, r.Client, service)
-	if err != nil {
-		return nil, err
-	}
-
-	// Get port configurations from annotations
-	portConfigs, err := helpers.GetPortConfigs(service, dest.IP, config.FilterAnnotation)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get port configurations: %w", err)
-	}
-
-	return portConfigs, nil
+	return errors.Join(errs...)
 }
 
 // detectPortConflicts finds existing rules that conflict with desired ports but have different names
@@ -496,7 +512,7 @@ func (r *PortForwardReconciler) detectPortConflicts(currentRules []*unifi.PortFo
 		fwdPort := ports.ParseOrEmpty(rule.FwdPort)
 
 		// Skip if this rule is already owned by this service
-		if helpers.RuleBelongsToService(rule.Name, service.Namespace, service.Name) {
+		if ruleBelongsToService(rule.Name, service) {
 			continue
 		}
 
@@ -551,37 +567,6 @@ func (r *PortForwardReconciler) detectPortConflicts(currentRules []*unifi.PortFo
 	}
 
 	return operations
-}
-
-// validateConflictOperations checks if conflict operations are viable before execution
-func (r *PortForwardReconciler) validateConflictOperations(operations []PortOperation, currentRules []*unifi.PortForward) []PortOperation {
-	var validOperations []PortOperation
-	logger := ctrllog.FromContext(context.Background())
-
-	for _, op := range operations {
-		if op.Type == OpUpdate && op.Reason == "ownership_takeover" {
-			// For ownership takeovers, verify the rule actually exists on the router
-			ruleExists := false
-			for _, rule := range currentRules {
-				if rule.ID == op.ExistingRule.ID {
-					ruleExists = true
-					break
-				}
-			}
-
-			if !ruleExists {
-				logger.Info("Skipping invalid conflict operation - rule not found on router",
-					"operation", op.String(),
-					"rule_id", op.ExistingRule.ID,
-					"dst_port", op.Config.DstPort,
-					"protocol", op.Config.Protocol)
-				continue
-			}
-		}
-		validOperations = append(validOperations, op)
-	}
-
-	return validOperations
 }
 
 // countOwnershipTakeovers counts operations that are ownership takeovers

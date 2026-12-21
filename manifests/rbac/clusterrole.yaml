@@ -31,6 +31,12 @@ rules:
       - watch
       - update
   - apiGroups:
+      - gateway.networking.k8s.io
+    resources:
+      - gateways/finalizers
+    verbs:
+      - update
+  - apiGroups:
       - ""
     resources:
       - events
@@ -45,6 +51,8 @@ rules:
     verbs:
       - get
       - list
+      - patch
+      - update
       - watch
   - apiGroups:
       - unifi-port-forward.fiskhe.st
@@ -55,3 +63,10 @@ rules:
       - get
       - update
       - patch
+  - apiGroups:
+      - unifi-port-forward.fiskhe.st
+    resources:
+      - portforwardrules/finalizers
+      - natpolicyrules/finalizers
+    verbs:
+      - update

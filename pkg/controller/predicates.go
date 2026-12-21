@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"unifi-port-forward/pkg/config"
 
+	"unifi-port-forward/pkg/api/v1alpha1"
+
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -139,6 +141,37 @@ func (ServiceChangePredicate) Delete(e event.DeleteEvent) bool {
 	}
 
 	return false
+}
+
+// PortForwardRuleChangePredicate ignores status-only updates, which would
+// otherwise immediately re-enqueue a rule after its own status write and turn
+// an error state into a fast reconcile loop.
+type PortForwardRuleChangePredicate struct{}
+
+var _ predicate.Predicate = PortForwardRuleChangePredicate{}
+
+func (PortForwardRuleChangePredicate) Generic(event.GenericEvent) bool {
+	return false
+}
+
+func (PortForwardRuleChangePredicate) Create(event.CreateEvent) bool {
+	return true
+}
+
+func (PortForwardRuleChangePredicate) Delete(event.DeleteEvent) bool {
+	return true
+}
+
+func (PortForwardRuleChangePredicate) Update(e event.UpdateEvent) bool {
+	oldRule, oldOK := e.ObjectOld.(*v1alpha1.PortForwardRule)
+	newRule, newOK := e.ObjectNew.(*v1alpha1.PortForwardRule)
+	if !oldOK || !newOK {
+		return true
+	}
+	if oldRule.Generation != newRule.Generation {
+		return true
+	}
+	return oldRule.DeletionTimestamp.IsZero() != newRule.DeletionTimestamp.IsZero()
 }
 
 // hasPortForwardAnnotation checks if service has port forwarding annotation

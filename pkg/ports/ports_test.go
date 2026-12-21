@@ -278,3 +278,22 @@ func TestFromPort(t *testing.T) {
 		t.Errorf("FromPort(8080) = %q, want 8080", got)
 	}
 }
+
+func TestSpecSingles(t *testing.T) {
+	if got := (Spec{}).Singles(); len(got) != 0 {
+		t.Fatalf("empty Singles() = %v, want empty", got)
+	}
+	if got := MustParse("8080").Singles(); len(got) != 1 || got[0].String() != "8080" {
+		t.Fatalf("single Singles() = %v", got)
+	}
+	got := MustParse("80,443-444").Singles()
+	want := []string{"80", "443", "444"}
+	if len(got) != len(want) {
+		t.Fatalf("Singles() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("Singles()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

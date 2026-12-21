@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/filipowm/go-unifi/unifi"
@@ -42,11 +43,12 @@ func newRuleReconciler(t *testing.T, services ...*corev1.Service) (*PortForwardR
 	}
 
 	return &PortForwardRuleReconciler{
-		Client:   fakeClient,
-		Router:   mockRouter,
-		Scheme:   scheme,
-		Config:   &config.Config{Debug: true},
-		Recorder: &record.FakeRecorder{},
+		Client:          fakeClient,
+		Router:          mockRouter,
+		Scheme:          scheme,
+		Config:          &config.Config{Debug: true},
+		Recorder:        &record.FakeRecorder{},
+		RouterMutations: NewRouterMutationLock(),
 	}, mockRouter
 }
 
@@ -242,6 +244,7 @@ func TestGetServiceDestinationRejectsRangePastMaxPort(t *testing.T) {
 
 func TestReconcilePortForwardRuleCreatesRangeRule(t *testing.T) {
 	service := loadBalancerService("game", "default", "udp", 27015, "192.168.1.60")
+	service.Spec.Ports[0].Protocol = corev1.ProtocolUDP
 	reconciler, mockRouter := newRuleReconciler(t, service)
 
 	rule := &v1alpha1.PortForwardRule{
@@ -260,18 +263,20 @@ func TestReconcilePortForwardRuleCreatesRangeRule(t *testing.T) {
 	}
 
 	created := mockRouter.GetPortForwardRules()
-	if len(created) != 1 {
-		t.Fatalf("expected 1 router rule, got %d: %+v", len(created), created)
+	if len(created) != 6 {
+		t.Fatalf("expected 6 per-port router rules, got %d: %+v", len(created), created)
 	}
-
-	if created[0].DstPort != "27015-27020" {
-		t.Errorf("router DstPort = %q, want 27015-27020", created[0].DstPort)
-	}
-	if created[0].FwdPort != "27015-27020" {
-		t.Errorf("router FwdPort = %q, want 27015-27020", created[0].FwdPort)
-	}
-	if created[0].Name != "default/game-rule:27015-27020" {
-		t.Errorf("router rule name = %q, want default/game-rule:27015-27020", created[0].Name)
+	for i, pf := range created {
+		port := strconv.Itoa(27015 + i)
+		if pf.DstPort != port || pf.FwdPort != port {
+			t.Errorf("rule %d ports = %s -> %s, want %s -> %s", i, pf.DstPort, pf.FwdPort, port, port)
+		}
+		if want := "portforwardrule/default/game-rule:" + port; pf.Name != want {
+			t.Errorf("rule %d name = %q, want %q", i, pf.Name, want)
+		}
+		if pf.Proto != "udp" {
+			t.Errorf("rule %d proto = %q, want udp", i, pf.Proto)
+		}
 	}
 
 	// The print column reads status.externalPorts, so it must always be a string
@@ -289,6 +294,94 @@ func TestReconcilePortForwardRuleCreatesRangeRule(t *testing.T) {
 	if rule.Status.ServiceStatus.ServicePort != 27015 {
 		t.Errorf("status ServicePort = %d, want 27015", rule.Status.ServiceStatus.ServicePort)
 	}
+}
+
+func TestReconcileStandaloneRangeRuleExpandsPerDestinationPort(t *testing.T) {
+	reconciler, mockRouter := newRuleReconciler(t)
+
+	rule := &v1alpha1.PortForwardRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "range-rule", Namespace: "default"},
+		Spec: v1alpha1.PortForwardRuleSpec{
+			ExternalPort:    intstr.FromString("39120-39121"),
+			DestinationPort: portStringPtr("39122-39123"),
+			Protocol:        "tcp",
+			DestinationIP:   stringPtr("192.168.1.50"),
+			Interface:       "wan",
+			Enabled:         true,
+		},
+	}
+
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("reconcilePortForwardRule returned error: %v", err)
+	}
+
+	created := mockRouter.GetPortForwardRules()
+	if len(created) != 2 {
+		t.Fatalf("expected 2 expanded rules, got %d: %+v", len(created), created)
+	}
+	for i, want := range []struct{ dst, fwd, name string }{
+		{"39120", "39122", "portforwardrule/default/range-rule:39120"},
+		{"39121", "39123", "portforwardrule/default/range-rule:39121"},
+	} {
+		if created[i].DstPort != want.dst || created[i].FwdPort != want.fwd || created[i].Name != want.name {
+			t.Errorf("rule %d = %+v, want %+v", i, created[i], want)
+		}
+	}
+	if rule.Status.RouterRuleID != "portforwardrule/default/range-rule:39120,portforwardrule/default/range-rule:39121" {
+		t.Errorf("RouterRuleID = %q", rule.Status.RouterRuleID)
+	}
+
+	if err := reconciler.deleteRouterRuleByID(context.Background(), rule); err != nil {
+		t.Fatalf("deleteRouterRuleByID returned error: %v", err)
+	}
+	if remaining := mockRouter.GetPortForwardRules(); len(remaining) != 0 {
+		t.Fatalf("expanded rules were not deleted: %+v", remaining)
+	}
+}
+
+func TestReconcileRangeRuleWithSingleDestinationPortStaysOneRule(t *testing.T) {
+	reconciler, mockRouter := newRuleReconciler(t)
+
+	rule := &v1alpha1.PortForwardRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "range-single-fwd", Namespace: "default"},
+		Spec: v1alpha1.PortForwardRuleSpec{
+			ExternalPort:    intstr.FromString("39120-39121"),
+			DestinationPort: portStringPtr("39122"),
+			Protocol:        "tcp",
+			DestinationIP:   stringPtr("192.168.1.50"),
+			Interface:       "wan",
+			Enabled:         true,
+		},
+	}
+
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("reconcilePortForwardRule returned error: %v", err)
+	}
+	created := mockRouter.GetPortForwardRules()
+	if len(created) != 1 || created[0].DstPort != "39120-39121" || created[0].FwdPort != "39122" {
+		t.Fatalf("expected one range rule with single destination, got %+v", created)
+	}
+	if err := reconciler.deleteRouterRuleByID(context.Background(), rule); err != nil {
+		t.Fatalf("deleteRouterRuleByID returned error: %v", err)
+	}
+	if remaining := mockRouter.GetPortForwardRules(); len(remaining) != 0 {
+		t.Fatalf("range rule was not deleted: %+v", remaining)
+	}
+}
+
+func TestExpandRouterRuleBindingsRejectsMismatchedCounts(t *testing.T) {
+	_, err := expandRouterRuleBindings(
+		ports.MustParse("8000-8001"),
+		[]destinationBinding{{Protocol: "tcp", IP: "192.168.1.50", Ports: ports.MustParse("9000-9002")}},
+	)
+	if err == nil {
+		t.Fatal("expected count mismatch error")
+	}
+}
+
+func portStringPtr(value string) *intstr.IntOrString {
+	v := intstr.FromString(value)
+	return &v
 }
 
 // TestRulePortKeyNormalizesRouterFormatting guards the drift comparison: a rule
@@ -311,5 +404,71 @@ func TestRulePortKeyNormalizesRouterFormatting(t *testing.T) {
 
 	if mismatch := determineMismatchType(routerRule, desired, &ChangeContext{}); mismatch == "port" || mismatch == "fwdport" {
 		t.Errorf("equivalent port specs should not report a port mismatch, got %q", mismatch)
+	}
+}
+
+func TestReconcileUpdateRemovesStaleRangeRules(t *testing.T) {
+	reconciler, mockRouter := newRuleReconciler(t)
+	rule := &v1alpha1.PortForwardRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "shrinking-rule", Namespace: "default"},
+		Spec: v1alpha1.PortForwardRuleSpec{
+			ExternalPort:    intstr.FromString("39200-39202"),
+			DestinationPort: portStringPtr("39200-39202"),
+			Protocol:        "tcp",
+			DestinationIP:   stringPtr("192.168.1.50"),
+			Interface:       "wan",
+			Enabled:         true,
+		},
+	}
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if got := len(mockRouter.GetPortForwardRules()); got != 3 {
+		t.Fatalf("initial rule count = %d, want 3", got)
+	}
+
+	rule.Spec.ExternalPort = intstr.FromString("39200-39201")
+	rule.Spec.DestinationPort = portStringPtr("39200-39201")
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("update reconcile: %v", err)
+	}
+	rules := mockRouter.GetPortForwardRules()
+	if len(rules) != 2 {
+		t.Fatalf("rule count after shrink = %d, want 2: %+v", len(rules), rules)
+	}
+	for _, pf := range rules {
+		if pf.DstPort == "39202" {
+			t.Fatalf("stale rule for removed port remains: %+v", rules)
+		}
+	}
+}
+
+func TestReconcileProtocolChangeReplacesStaleProtocolRule(t *testing.T) {
+	reconciler, mockRouter := newRuleReconciler(t)
+	rule := &v1alpha1.PortForwardRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "protocol-rule", Namespace: "default"},
+		Spec: v1alpha1.PortForwardRuleSpec{
+			ExternalPort:    intstr.FromString("39210"),
+			DestinationPort: portStringPtr("39210"),
+			Protocol:        protocolBoth,
+			DestinationIP:   stringPtr("192.168.1.50"),
+			Interface:       "wan",
+			Enabled:         true,
+		},
+	}
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+	if rules := mockRouter.GetPortForwardRules(); len(rules) != 1 || rules[0].Proto != routerProtocolBoth {
+		t.Fatalf("unexpected initial rules: %+v", rules)
+	}
+
+	rule.Spec.Protocol = protocolTCP
+	if err := reconciler.reconcilePortForwardRule(context.Background(), rule); err != nil {
+		t.Fatalf("update reconcile: %v", err)
+	}
+	rules := mockRouter.GetPortForwardRules()
+	if len(rules) != 1 || rules[0].Proto != protocolTCP {
+		t.Fatalf("stale protocol rule not replaced: %+v", rules)
 	}
 }

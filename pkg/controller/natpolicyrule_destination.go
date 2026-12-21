@@ -104,21 +104,9 @@ func (r *NATPolicyRuleReconciler) resolveNATTarget(ctx context.Context, rule *v1
 }
 
 func resolveServiceTarget(service *corev1.Service, selector, requestedProtocol string) (int32, string, error) {
-	numeric, numericErr := parseNumericPort(selector)
-
-	var candidates []*corev1.ServicePort
-	for i := range service.Spec.Ports {
-		sp := &service.Spec.Ports[i]
-		if numericErr == nil {
-			if int32(sp.Port) == numeric {
-				candidates = append(candidates, sp)
-			}
-		} else if sp.Name == selector {
-			candidates = append(candidates, sp)
-		}
-	}
-	if len(candidates) == 0 {
-		return 0, "", definitiveResolutionError("port %s not found in service %s/%s", selector, service.Namespace, service.Name)
+	candidates, numeric, err := servicePortCandidates(service, selector)
+	if err != nil {
+		return 0, "", definitiveResolutionError("%w", err)
 	}
 
 	for _, sp := range candidates {
@@ -127,7 +115,7 @@ func resolveServiceTarget(service *corev1.Service, selector, requestedProtocol s
 		}
 	}
 
-	if numericErr != nil {
+	if !numeric {
 		// A named port identifies one protocol.
 		sp := candidates[0]
 		proto := strings.ToLower(string(sp.Protocol))

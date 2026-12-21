@@ -4,8 +4,8 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"reflect"
 	"strings"
-	"sync"
 	"time"
 
 	"unifi-port-forward/pkg/api/v1alpha1"
@@ -15,11 +15,14 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -31,28 +34,16 @@ import (
 // PortForwardRuleReconciler reconciles PortForwardRule resources
 type PortForwardRuleReconciler struct {
 	client.Client
-	Scheme   *runtime.Scheme
-	Router   routers.Router
-	Config   *config.Config
-	Recorder record.EventRecorder
-
-	// activeReconciliations tracks ongoing reconciliations per resource
-	activeReconciliations sync.Map
+	Scheme          *runtime.Scheme
+	Router          routers.Router
+	Config          *config.Config
+	Recorder        record.EventRecorder
+	RouterMutations *RouterMutationLock
 }
 
 // Reconcile implements the reconciliation logic for PortForwardRule resources
 func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	unlock := lockRouterMutations()
-	defer unlock()
 	logger := ctrllog.FromContext(ctx).WithValues("portforwardrule", req.NamespacedName)
-
-	// Check if reconciliation is already in progress for this resource
-	resourceKey := fmt.Sprintf("%s/%s", req.Namespace, req.Name)
-	if _, exists := r.activeReconciliations.LoadOrStore(resourceKey, true); exists {
-		logger.Info("Reconciliation already in progress, skipping", "resourceKey", resourceKey)
-		return ctrl.Result{RequeueAfter: time.Second * 5}, nil
-	}
-	defer r.activeReconciliations.Delete(resourceKey)
 
 	rule := &v1alpha1.PortForwardRule{}
 	if err := r.Get(ctx, req.NamespacedName, rule); err != nil {
@@ -65,6 +56,9 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 
 	if !controllerutil.ContainsFinalizer(rule, config.FinalizerLabel) {
+		if !rule.DeletionTimestamp.IsZero() {
+			return ctrl.Result{}, nil
+		}
 		controllerutil.AddFinalizer(rule, config.FinalizerLabel)
 		if err := r.Update(ctx, rule); err != nil {
 			logger.Error(err, "Failed to add finalizer")
@@ -77,17 +71,25 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return r.handleRuleDeletion(ctx, req.NamespacedName)
 	}
 
+	wasActive := rule.Status.Phase == v1alpha1.PhaseActive
+	previousStatus := *rule.Status.DeepCopy()
+	clearInactiveDestinationStatus(rule)
+
 	if err := r.validateRule(ctx, rule); err != nil {
 		logger.Error(err, "Rule validation failed")
-		r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhaseFailed, err.Error())
+		statusErr := r.updateRuleStatusWithRetryFrom(ctx, rule, v1alpha1.PhaseFailed, err.Error(), &previousStatus)
+		if statusErr != nil {
+			return ctrl.Result{}, stderrors.Join(err, statusErr)
+		}
 		return ctrl.Result{}, err
 	}
 
 	if err := r.reconcilePortForwardRule(ctx, rule); err != nil {
 		if isGatewayTargetUnavailable(err) {
 			logger.Info("Gateway target unavailable, holding current port forward rule", "error", err.Error())
-			rule.Status.ServiceStatus = nil
-			r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhasePending, err.Error())
+			if statusErr := r.updateRuleStatusWithRetryFrom(ctx, rule, v1alpha1.PhasePending, err.Error(), &previousStatus); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
 			return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
 		}
 		// Check for special overlap error that needs backoff
@@ -95,7 +97,9 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			logger.Info("Port forward overlap detected, applying exponential backoff",
 				"rule", rule.Name,
 				"namespace", rule.Namespace)
-			r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhaseFailed, "Port forward overlap conflict")
+			if statusErr := r.updateRuleStatusWithRetryFrom(ctx, rule, v1alpha1.PhaseFailed, "Port forward overlap conflict", &previousStatus); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
 			return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
 		} else {
 			// For any other error, apply a shorter backoff to prevent spam
@@ -103,15 +107,44 @@ func (r *PortForwardRuleReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				"rule", rule.Name,
 				"namespace", rule.Namespace,
 				"error", err.Error())
-			r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhaseFailed, err.Error())
+			if statusErr := r.updateRuleStatusWithRetryFrom(ctx, rule, v1alpha1.PhaseFailed, err.Error(), &previousStatus); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
 			return ctrl.Result{RequeueAfter: time.Minute * 1}, nil
 		}
 	}
 
-	r.updateRuleStatusWithRetry(ctx, rule, v1alpha1.PhaseActive, "")
+	if statusErr := r.updateRuleStatusWithRetryFrom(ctx, rule, v1alpha1.PhaseActive, "", &previousStatus); statusErr != nil {
+		return ctrl.Result{}, statusErr
+	}
+	if !wasActive || portForwardRuleStateChanged(&previousStatus, &rule.Status) {
+		if r.Recorder != nil {
+			r.Recorder.Event(rule, corev1.EventTypeNormal, "RuleApplied",
+				fmt.Sprintf("Port forwarding rule applied to router (ID: %s)", rule.Status.RouterRuleID))
+		}
+	}
 
 	logger.V(1).Info("Successfully reconciled PortForwardRule")
 	return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
+}
+
+func portForwardRuleStateChanged(before, after *v1alpha1.PortForwardRuleStatus) bool {
+	return before.RouterRuleID != after.RouterRuleID ||
+		before.ExternalPorts != after.ExternalPorts ||
+		before.ObservedGeneration != after.ObservedGeneration ||
+		!reflect.DeepEqual(before.ServiceStatus, after.ServiceStatus) ||
+		!reflect.DeepEqual(before.GatewayStatus, after.GatewayStatus)
+}
+
+// clearInactiveDestinationStatus drops status fields that belong to a destination
+// mode no longer selected by the spec.
+func clearInactiveDestinationStatus(rule *v1alpha1.PortForwardRule) {
+	if rule.Spec.ServiceRef == nil {
+		rule.Status.ServiceStatus = nil
+	}
+	if rule.Spec.GatewayRef == nil {
+		rule.Status.GatewayStatus = nil
+	}
 }
 
 // validateRule validates the PortForwardRule
@@ -126,23 +159,87 @@ func (r *PortForwardRuleReconciler) validateRule(ctx context.Context, rule *v1al
 		}
 	}
 
-	if conflictErrs := rule.ValidateCrossNamespacePortConflict(ctx, r.Client); len(conflictErrs) > 0 {
-		// For cross-namespace conflicts, we update status with warnings
-		// but don't fail reconciliation unless it's same-namespace conflict
-		for _, err := range conflictErrs {
-			if err.Type == field.ErrorTypeForbidden {
-				return fmt.Errorf("port conflict: %s", err.Detail)
-			}
-		}
+	conflictErrs := rule.ValidateCrossNamespacePortConflict(ctx, r.Client)
+	if len(conflictErrs) == 0 {
+		rule.Status.Conflicts = nil
+		return nil
 	}
 
-	return nil
+	policy := rule.Spec.ConflictPolicy
+	if policy == "" {
+		policy = "warn"
+	}
+	if policy == "ignore" {
+		rule.Status.Conflicts = nil
+		return nil
+	}
+
+	severity := "Warning"
+	if policy == "error" {
+		severity = "Error"
+	}
+	now := metav1.Now()
+	conflicts := make([]v1alpha1.PortConflict, 0, len(conflictErrs))
+	for _, err := range conflictErrs {
+		if err.Type != field.ErrorTypeForbidden {
+			continue
+		}
+		conflicts = append(conflicts, v1alpha1.PortConflict{
+			ConflictType: "PortConflict",
+			Description:  err.Detail,
+			Severity:     severity,
+			Timestamp:    &now,
+		})
+	}
+	if len(conflicts) == 0 {
+		return nil
+	}
+	changed := !reflect.DeepEqual(rule.Status.Conflicts, conflicts)
+	rule.Status.Conflicts = conflicts
+	if policy == "warn" && changed && r.Recorder != nil {
+		r.Recorder.Event(rule, corev1.EventTypeWarning, "PortConflict", conflicts[0].Description)
+	}
+	return fmt.Errorf("port conflict: %s", conflicts[0].Description)
 }
 
 // ErrPortForwardOverlaps signals that UniFi rejected a rule because it overlaps
 // an existing one. Reconcile matches on the message and backs off rather than
 // retrying immediately.
 var ErrPortForwardOverlaps = fmt.Errorf("PortForwardOverlaps: requires backoff")
+
+func routerRuleName(rule *v1alpha1.PortForwardRule, binding routerRuleBinding) string {
+	return fmt.Sprintf("portforwardrule/%s/%s:%s", rule.Namespace, rule.Name, binding.DstPorts)
+}
+
+func routerRuleKey(name, protocol string, dst ports.Spec) string {
+	return fmt.Sprintf("%s|%s|%s", name, strings.ToLower(protocol), dst)
+}
+
+func validRouterRuleSuffix(rest string) bool {
+	portPart, suffix, hasSuffix := strings.Cut(rest, "/")
+	if hasSuffix {
+		switch suffix {
+		case protocolTCP, protocolUDP, protocolBoth, routerProtocolBoth:
+		default:
+			return false
+		}
+	}
+	_, err := ports.Parse(portPart)
+	return err == nil
+}
+
+// ownsRouterRule reports whether name follows this PortForwardRule's naming
+// scheme: "portforwardrule/{namespace}/{name}:<port-spec>" with an optional
+// protocol suffix. Legacy "{namespace}/{name}:<port-spec>" names are also
+// recognized so existing rules can be swept on update or deletion.
+func ownsRouterRule(rule *v1alpha1.PortForwardRule, name string) bool {
+	prefix := fmt.Sprintf("portforwardrule/%s/%s:", rule.Namespace, rule.Name)
+	if rest, ok := strings.CutPrefix(name, prefix); ok {
+		return validRouterRuleSuffix(rest)
+	}
+	rest, ok := strings.CutPrefix(name, fmt.Sprintf("%s/%s:", rule.Namespace, rule.Name))
+	return ok && validRouterRuleSuffix(rest)
+}
 
 // reconcilePortForwardRule creates/updates the port forwarding rule on the router
 func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context, rule *v1alpha1.PortForwardRule) error {
@@ -158,18 +255,35 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 		return fmt.Errorf("failed to get destination: %w", err)
 	}
 
-	srcIP := ""
-	if rule.Spec.SourceIPRestriction != nil {
-		srcIP = *rule.Spec.SourceIPRestriction
+	bindings, err := expandRouterRuleBindings(externalPorts, resolved.bindings)
+	if err != nil {
+		return fmt.Errorf("failed to expand destination bindings: %w", err)
 	}
 
-	ruleIDs := make([]string, 0, len(resolved.bindings))
-	for _, binding := range resolved.bindings {
-		// UniFi keys rules by name, so a rule that splits across protocols has to
-		// put the protocol in the name or its two halves would collide and each
-		// reconcile would rewrite the other.
-		name := fmt.Sprintf("%s/%s:%s", rule.Namespace, rule.Name, externalPorts)
-		if len(resolved.bindings) > 1 {
+	protocolSuffix := false
+	seenDstPorts := make(map[string]bool, len(bindings))
+	for _, binding := range bindings {
+		key := binding.DstPorts.String()
+		if seenDstPorts[key] {
+			protocolSuffix = true
+			break
+		}
+		seenDstPorts[key] = true
+	}
+
+	srcIP := "any"
+	if rule.Spec.SourceIPRestriction != nil && *rule.Spec.SourceIPRestriction != "" {
+		srcIP = routers.NormalizeSourceIP(*rule.Spec.SourceIPRestriction)
+	}
+
+	planned := make([]routers.PortConfig, 0, len(bindings))
+	desiredKeys := make(map[string]bool, len(bindings))
+	for _, binding := range bindings {
+		// UniFi keys rules by name, so rules that split across protocols on
+		// the same external port have to include the protocol or they
+		// would collide and each reconcile would rewrite the other.
+		name := routerRuleName(rule, binding)
+		if protocolSuffix {
 			name = fmt.Sprintf("%s/%s", name, binding.Protocol)
 		}
 
@@ -177,25 +291,59 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 			Name:      name,
 			Enabled:   rule.Spec.Enabled,
 			Interface: rule.Spec.Interface,
-			DstPort:   externalPorts, // External port(s) (what users connect to)
-			FwdPort:   binding.Ports, // Internal port(s) (what the service listens on)
+			DstPort:   binding.DstPorts, // External port(s) (what users connect to)
+			FwdPort:   binding.FwdPorts, // Internal port(s) (what the service listens on)
 			SrcIP:     srcIP,
 			DstIP:     binding.IP,
 			Protocol:  binding.Protocol,
 		}
+		planned = append(planned, routerRule)
+		desiredKeys[routerRuleKey(name, binding.Protocol, binding.DstPorts)] = true
+	}
 
-		if err := r.applyRouterRule(ctx, rule, externalPorts, routerRule); err != nil {
-			return err
+	ruleIDs := make([]string, 0, len(planned))
+	err = r.RouterMutations.Do(ctx, func() error {
+		existingRules, err := r.Router.ListAllPortForwards(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to list router rules before apply: %w", err)
 		}
-		ruleIDs = append(ruleIDs, name)
+		var staleIDs []string
+		for _, existing := range existingRules {
+			if existing == nil || !ownsRouterRule(rule, existing.Name) {
+				continue
+			}
+			key := routerRuleKey(existing.Name, existing.Proto, ports.ParseOrEmpty(existing.DstPort))
+			if desiredKeys[key] {
+				continue
+			}
+			logger.Info("Deleting stale router rule",
+				"routerRuleID", existing.ID,
+				"name", existing.Name,
+				"port", existing.DstPort,
+				"protocol", existing.Proto)
+			staleIDs = append(staleIDs, existing.ID)
+		}
+		for _, id := range staleIDs {
+			if err := r.Router.DeletePortForwardByID(ctx, id); err != nil {
+				return err
+			}
+		}
+
+		for _, plannedRule := range planned {
+			if err := r.applyRouterRuleLocked(ctx, rule, plannedRule.DstPort, plannedRule); err != nil {
+				return err
+			}
+			ruleIDs = append(ruleIDs, plannedRule.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	now := metav1.Now()
-	rule.Status.RouterRuleID = strings.Join(ruleIDs, ",")
-	rule.Status.ExternalPorts = externalPorts.String()
-	rule.Status.LastAppliedTime = &now
-	rule.Status.ObservedGeneration = rule.Generation
-
+	ruleIDValue := strings.Join(ruleIDs, ",")
+	newServiceStatus := (*v1alpha1.ServiceStatus)(nil)
 	if rule.Spec.ServiceRef != nil {
 		namespace := rule.Namespace
 		if rule.Spec.ServiceRef.Namespace != nil {
@@ -211,32 +359,42 @@ func (r *PortForwardRuleReconciler) reconcilePortForwardRule(ctx context.Context
 			}
 		}
 
-		rule.Status.ServiceStatus = &v1alpha1.ServiceStatus{
+		newServiceStatus = &v1alpha1.ServiceStatus{
 			Name:           rule.Spec.ServiceRef.Name,
 			Namespace:      namespace,
 			LoadBalancerIP: resolved.bindings[0].IP,
 			ServicePort:    int32(resolved.bindings[0].Ports.Low()),
 			ServicePorts:   strings.Join(internal, ","),
 		}
-	} else {
-		rule.Status.ServiceStatus = nil
 	}
+	var newGatewayStatus *v1alpha1.GatewayStatus
 	if rule.Spec.GatewayRef != nil {
-		rule.Status.GatewayStatus = resolved.gatewayStatus
-	} else {
-		rule.Status.GatewayStatus = nil
+		newGatewayStatus = resolved.gatewayStatus
 	}
 
-	r.Recorder.Event(rule, corev1.EventTypeNormal, "RuleApplied",
-		fmt.Sprintf("Port forwarding rule applied to router (ID: %s)", rule.Status.RouterRuleID))
+	stateChanged := rule.Status.RouterRuleID != ruleIDValue ||
+		rule.Status.ExternalPorts != externalPorts.String() ||
+		rule.Status.ObservedGeneration != rule.Generation ||
+		!reflect.DeepEqual(rule.Status.ServiceStatus, newServiceStatus) ||
+		!reflect.DeepEqual(rule.Status.GatewayStatus, newGatewayStatus)
+
+	rule.Status.RouterRuleID = ruleIDValue
+	rule.Status.ExternalPorts = externalPorts.String()
+	rule.Status.ObservedGeneration = rule.Generation
+	rule.Status.ServiceStatus = newServiceStatus
+	rule.Status.GatewayStatus = newGatewayStatus
+	rule.Status.Conflicts = nil
+	if stateChanged || rule.Status.LastAppliedTime == nil {
+		rule.Status.LastAppliedTime = &now
+	}
 
 	logger.V(1).Info("Successfully applied port forwarding rule", "routerRuleID", rule.Status.RouterRuleID)
 	return nil
 }
 
-// applyRouterRule creates or takes ownership of the single router rule described
-// by routerRule.
-func (r *PortForwardRuleReconciler) applyRouterRule(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec, routerRule routers.PortConfig) error {
+// applyRouterRuleLocked creates or takes ownership of one router rule. The
+// caller must hold the router mutation transaction.
+func (r *PortForwardRuleReconciler) applyRouterRuleLocked(ctx context.Context, rule *v1alpha1.PortForwardRule, externalPorts ports.Spec, routerRule routers.PortConfig) error {
 	logger := ctrllog.FromContext(ctx)
 
 	if err := checkStandardPortForwardNATConflicts(ctx, r.Router, routerRule); err != nil {
@@ -254,22 +412,20 @@ func (r *PortForwardRuleReconciler) applyRouterRule(ctx context.Context, rule *v
 		needsOwnership := false
 		reason := ""
 
+		if !ownsRouterRule(rule, existingRule.Name) {
+			if kind := controllerRuleKind(existingRule.Name); kind != ruleKindManual {
+				return fmt.Errorf("%w: existing %s rule %q overlaps port %s/%s",
+					ErrPortForwardOverlaps, kind, existingRule.Name, externalPorts, routerRule.Protocol)
+			}
+		}
+
 		// Check if we need to take ownership or update existing rule
-		if !strings.HasPrefix(existingRule.Name, fmt.Sprintf("%s/%s:", rule.Namespace, rule.Name)) {
+		if !ownsRouterRule(rule, existingRule.Name) {
 			needsOwnership = true
 			reason = "ownership_takeover"
-		} else if existingRule.Name != routerRule.Name {
+		} else if mismatch := routerRuleMismatch(existingRule, routerRule); mismatch != "" {
 			needsOwnership = true
-			reason = "name_mismatch"
-		} else if existingRule.Fwd != routerRule.DstIP {
-			needsOwnership = true
-			reason = "ip_mismatch"
-		} else if !ports.ParseOrEmpty(existingRule.FwdPort).Equal(routerRule.FwdPort) {
-			needsOwnership = true
-			reason = "fwd_port_mismatch"
-		} else if existingRule.Enabled != routerRule.Enabled {
-			needsOwnership = true
-			reason = "enabled_mismatch"
+			reason = mismatch + "_mismatch"
 		}
 
 		if needsOwnership {
@@ -325,10 +481,18 @@ func (r *PortForwardRuleReconciler) applyRouterRule(ctx context.Context, rule *v
 
 // Protocol values accepted by PortForwardRuleSpec.Protocol.
 const (
-	protocolTCP  = "tcp"
-	protocolUDP  = "udp"
-	protocolBoth = "both"
+	protocolTCP        = "tcp"
+	protocolUDP        = "udp"
+	protocolBoth       = "both"
+	routerProtocolBoth = "tcp_udp"
 )
+
+func routerProtocol(protocol string) string {
+	if protocol == protocolBoth {
+		return routerProtocolBoth
+	}
+	return protocol
+}
 
 // destinationBinding is one router rule's worth of resolved destination: the
 // protocol it carries, and where that protocol's traffic is sent.
@@ -336,6 +500,58 @@ type destinationBinding struct {
 	Protocol string
 	IP       string
 	Ports    ports.Spec
+}
+
+// routerRuleBinding is one concrete router rule. Unlike destinationBinding, an
+// expanded rule has a single external port and a single forward port.
+type routerRuleBinding struct {
+	Protocol string
+	IP       string
+	DstPorts ports.Spec
+	FwdPorts ports.Spec
+}
+
+// expandRouterRuleBindings turns resolved destination bindings into the
+// individual rules UniFi can actually accept. UniFi rejects a multi-port
+// fwd_port, so multi-port destination specs are paired one-for-one with the
+// external ports; a single destination port keeps the external spec intact
+// (ranges/lists on dst_port are supported).
+func expandRouterRuleBindings(externalPorts ports.Spec, bindings []destinationBinding) ([]routerRuleBinding, error) {
+	expanded := make([]routerRuleBinding, 0, len(bindings))
+	for _, binding := range bindings {
+		protocol := routerProtocol(binding.Protocol)
+		if binding.Ports.IsEmpty() {
+			return nil, fmt.Errorf("destination ports are empty")
+		}
+		if binding.Ports.Count() <= 1 {
+			expanded = append(expanded, routerRuleBinding{
+				Protocol: protocol,
+				IP:       binding.IP,
+				DstPorts: externalPorts,
+				FwdPorts: binding.Ports,
+			})
+			continue
+		}
+		if err := binding.Ports.CheckExpandedSize(); err != nil {
+			return nil, err
+		}
+
+		dstPorts := externalPorts.Singles()
+		fwdPorts := binding.Ports.Singles()
+		if len(dstPorts) != len(fwdPorts) {
+			return nil, fmt.Errorf("destination ports %s cover %d ports but external ports %s cover %d; must match one-for-one",
+				binding.Ports, len(fwdPorts), externalPorts, len(dstPorts))
+		}
+		for i := range fwdPorts {
+			expanded = append(expanded, routerRuleBinding{
+				Protocol: protocol,
+				IP:       binding.IP,
+				DstPorts: dstPorts[i],
+				FwdPorts: fwdPorts[i],
+			})
+		}
+	}
+	return expanded, nil
 }
 
 type destinationResolution struct {
@@ -381,9 +597,13 @@ func (r *PortForwardRuleReconciler) getGatewayDestinations(ctx context.Context, 
 	if err != nil {
 		return destinationResolution{}, gatewayTargetUnavailable("%w", err)
 	}
+	effectiveProtocol := rule.Spec.Protocol
+	if effectiveProtocol == "" {
+		effectiveProtocol = protocolTCP
+	}
 	return destinationResolution{
 		bindings: []destinationBinding{{
-			Protocol: rule.Spec.Protocol,
+			Protocol: effectiveProtocol,
 			IP:       dest.IP,
 			Ports:    destPorts,
 		}},
@@ -428,16 +648,9 @@ func (r *PortForwardRuleReconciler) getServiceDestinations(ctx context.Context, 
 	}
 
 	// Find the referenced service port
-	var servicePort *corev1.ServicePort
-	for i, port := range service.Spec.Ports {
-		if port.Name == rule.Spec.ServiceRef.Port || fmt.Sprintf("%d", port.Port) == rule.Spec.ServiceRef.Port {
-			servicePort = &service.Spec.Ports[i]
-			break
-		}
-	}
-
-	if servicePort == nil {
-		return nil, fmt.Errorf("port %s not found in service %s/%s", rule.Spec.ServiceRef.Port, namespace, rule.Spec.ServiceRef.Name)
+	servicePort, err := selectServicePort(&service, rule.Spec.ServiceRef.Port, rule.Spec.Protocol)
+	if err != nil {
+		return nil, err
 	}
 
 	isNodePort := service.Spec.Type == corev1.ServiceTypeNodePort
@@ -516,197 +729,137 @@ func (r *PortForwardRuleReconciler) splitNodePortBindings(service *corev1.Servic
 	}, nil
 }
 
-// updateRuleStatusWithRetry updates status of PortForwardRule with retry logic for conflicts
-func (r *PortForwardRuleReconciler) updateRuleStatusWithRetry(ctx context.Context, rule *v1alpha1.PortForwardRule, phase, errorMsg string) {
-	logger := ctrllog.FromContext(ctx)
+// applyPortForwardRuleStatus applies status metadata for a reconcile outcome.
+func applyPortForwardRuleStatus(base *v1alpha1.PortForwardRule, current v1alpha1.PortForwardRuleStatus, phase, errorMsg string) v1alpha1.PortForwardRuleStatus {
+	status := *current.DeepCopy()
+	status.Phase = phase
+	status.ObservedGeneration = base.Generation
 
-	// Use the existing updateRuleStatus logic but with retry
-	backoffDuration := 100 * time.Millisecond
-	maxAttempts := 3
+	conditionStatus := metav1.ConditionFalse
+	reason := "Failed"
+	message := errorMsg
+	switch phase {
+	case v1alpha1.PhaseActive:
+		conditionStatus = metav1.ConditionTrue
+		reason = "RuleApplied"
+		message = "Port forwarding rule successfully applied"
+	case v1alpha1.PhasePending:
+		reason = "TargetUnresolved"
+	}
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type:               "RuleReady",
+		Status:             conditionStatus,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: base.Generation,
+	})
 
-	for attempt := range maxAttempts {
-		if attempt > 0 {
-			logger.Info("Retrying status update attempt",
-				"attempt", attempt+1,
-				"maxAttempts", maxAttempts,
-				"backoff", backoffDuration.String(),
-				"rule", rule.Name,
-				"namespace", rule.Namespace)
-			time.Sleep(backoffDuration)
-			backoffDuration *= 2 // Exponential backoff
-
-			// Refresh resource to get latest version
-			if getErr := r.Get(ctx, client.ObjectKey{Namespace: rule.Namespace, Name: rule.Name}, rule); getErr != nil {
-				logger.Error(getErr, "Failed to refresh resource for retry",
-					"attempt", attempt+1,
-					"rule", rule.Name,
-					"namespace", rule.Namespace)
-				return // Can't retry without refreshed resource
-			}
-		}
-
-		// Apply status updates (this will modify the rule in-place)
-		rule.Status.Phase = phase
-
-		conditionType := "RuleReady"
-		status := metav1.ConditionFalse
-		reason := "Failed"
-		message := errorMsg
-
-		switch phase {
-		case v1alpha1.PhaseActive:
-			status = metav1.ConditionTrue
-			reason = "RuleApplied"
-			message = "Port forwarding rule successfully applied"
-		case v1alpha1.PhasePending:
-			reason = "TargetUnresolved"
-		}
-
-		// Update or add condition
-		conditions := rule.Status.Conditions
-		updatedConditions := make([]metav1.Condition, len(conditions))
-		copy(updatedConditions, conditions)
-
-		conditionFound := false
-		for i, condition := range updatedConditions {
-			if condition.Type == conditionType {
-				updatedConditions[i].Status = status
-				updatedConditions[i].Reason = reason
-				updatedConditions[i].Message = message
-				updatedConditions[i].LastTransitionTime = metav1.Now()
-				conditionFound = true
-				break
-			}
-		}
-
-		if !conditionFound {
-			updatedConditions = append(updatedConditions, metav1.Condition{
-				Type:               conditionType,
-				Status:             status,
-				LastTransitionTime: metav1.Now(),
-				Reason:             reason,
-				Message:            message,
-			})
-		}
-
-		rule.Status.Conditions = updatedConditions
-		if phase == v1alpha1.PhasePending && rule.Spec.GatewayRef != nil {
-			rule.Status.GatewayStatus = gatewayStatusForError(rule.Namespace, rule.Spec.GatewayRef, rule.Status.GatewayStatus, errorMsg)
-		}
-
-		// Update error info if failed
-		if phase == v1alpha1.PhaseFailed {
-			var retryCount int
-			if rule.Status.ErrorInfo != nil {
-				retryCount = rule.Status.ErrorInfo.RetryCount + 1
-			}
-			rule.Status.ErrorInfo = &v1alpha1.ErrorInfo{
-				Code:            "ReconciliationError",
-				Message:         errorMsg,
-				LastFailureTime: &metav1.Time{Time: time.Now()},
-				RetryCount:      retryCount,
-			}
-		} else {
-			rule.Status.ErrorInfo = nil
-		}
-
-		// Try to update status
-		err := r.Status().Update(ctx, rule)
-		if err == nil {
-			logger.V(1).Info("Successfully updated rule status",
-				"attempt", attempt+1,
-				"phase", phase,
-				"rule", rule.Name,
-				"namespace", rule.Namespace)
-			return // Success
-		}
-
-		if errors.IsConflict(err) {
-			logger.Info("Status update conflict detected, will retry",
-				"attempt", attempt+1,
-				"error", err.Error(),
-				"rule", rule.Name,
-				"namespace", rule.Namespace)
-			// Continue to next attempt with refreshed resource
-			continue
-		} else {
-			// Non-conflict error, don't retry
-			logger.Error(err, "Failed to update rule status (non-conflict error)",
-				"attempt", attempt+1,
-				"rule", rule.Name,
-				"namespace", rule.Namespace)
-			return
-		}
+	if phase == v1alpha1.PhasePending && base.Spec.GatewayRef != nil {
+		status.GatewayStatus = gatewayStatusForError(base.Namespace, base.Spec.GatewayRef, status.GatewayStatus, errorMsg)
 	}
 
-	// Max retries exceeded
-	logger.Error(nil, "Failed to update status after maximum retries",
-		"maxRetries", maxAttempts,
-		"rule", rule.Name,
-		"namespace", rule.Namespace)
+	if phase == v1alpha1.PhaseFailed {
+		var retryCount int
+		if status.ErrorInfo != nil {
+			retryCount = status.ErrorInfo.RetryCount + 1
+		}
+		now := metav1.Now()
+		status.ErrorInfo = &v1alpha1.ErrorInfo{
+			Code:            "ReconciliationError",
+			Message:         errorMsg,
+			LastFailureTime: &now,
+			RetryCount:      retryCount,
+		}
+	} else {
+		status.ErrorInfo = nil
+	}
+	return status
 }
 
-// deleteRouterRuleByID deletes router rule using proper identification
-func (r *PortForwardRuleReconciler) deleteRouterRuleByID(ctx context.Context, rule *v1alpha1.PortForwardRule) error {
+// updateRuleStatusWithRetry updates status of PortForwardRule with retry logic for conflicts
+func (r *PortForwardRuleReconciler) updateRuleStatusWithRetry(ctx context.Context, rule *v1alpha1.PortForwardRule, phase, errorMsg string) error {
+	return r.updateRuleStatusWithRetryFrom(ctx, rule, phase, errorMsg, nil)
+}
+
+func (r *PortForwardRuleReconciler) updateRuleStatusWithRetryFrom(ctx context.Context, rule *v1alpha1.PortForwardRule, phase, errorMsg string, before *v1alpha1.PortForwardRuleStatus) error {
 	logger := ctrllog.FromContext(ctx)
 
-	externalPorts, err := rule.Spec.ExternalPortSpec()
+	// Keep the status fields computed by reconcilePortForwardRule across a
+	// conflict refresh, which otherwise replaces the whole object.
+	desiredStatus := *rule.Status.DeepCopy()
+	nextStatus := applyPortForwardRuleStatus(rule, desiredStatus, phase, errorMsg)
+	if before != nil && reflect.DeepEqual(*before, nextStatus) {
+		logger.V(1).Info("Rule status unchanged, skipping update", "phase", phase, "rule", rule.Name)
+		return nil
+	}
+	rule.Status = nextStatus
+
+	key := client.ObjectKey{Namespace: rule.Namespace, Name: rule.Name}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		updateErr := r.Status().Update(ctx, rule)
+		if updateErr == nil {
+			return nil
+		}
+		if !errors.IsConflict(updateErr) {
+			return updateErr
+		}
+		latest := &v1alpha1.PortForwardRule{}
+		if getErr := r.Get(ctx, key, latest); getErr != nil {
+			return getErr
+		}
+		latest.Status = applyPortForwardRuleStatus(latest, desiredStatus, phase, errorMsg)
+		*rule = *latest
+		return updateErr
+	})
 	if err != nil {
-		return fmt.Errorf("invalid externalPort: %w", err)
+		logger.Error(err, "Failed to update rule status", "phase", phase, "rule", rule.Name, "namespace", rule.Namespace)
+		return err
 	}
-
-	// A "both" rule may have been applied as a single both rule or split into a
-	// tcp and a udp rule, depending on the Service it resolved to at the time.
-	// Which one it was is not recorded anywhere durable, so deletion sweeps all
-	// three rather than trusting the spec to describe what is on the router.
-	protocols := []string{rule.Spec.Protocol}
-	if rule.Spec.Protocol == protocolBoth {
-		protocols = append(protocols, protocolTCP, protocolUDP)
-	}
-
-	// Rules this CR owns are named "{namespace}/{name}:...". Matching on that
-	// prefix keeps the sweep from deleting a different CR's rule that happens to
-	// share an external port and protocol.
-	owned := fmt.Sprintf("%s/%s:", rule.Namespace, rule.Name)
-
-	var deleted int
-	for _, protocol := range protocols {
-		pf, exists, err := r.Router.CheckPort(ctx, externalPorts, protocol)
-		if err != nil {
-			return fmt.Errorf("failed to find router rule for deletion: %w", err)
-		}
-
-		if !exists || pf == nil {
-			continue
-		}
-
-		if !strings.HasPrefix(pf.Name, owned) {
-			logger.V(1).Info("Skipping router rule not owned by this resource during deletion",
-				"port", externalPorts,
-				"protocol", protocol,
-				"existing_rule_name", pf.Name)
-			continue
-		}
-
-		logger.V(1).Info("Deleting router rule by ID",
-			"routerRuleID", pf.ID,
-			"port", externalPorts,
-			"protocol", protocol)
-
-		if err := r.Router.DeletePortForwardByID(ctx, pf.ID); err != nil {
-			return err
-		}
-		deleted++
-	}
-
-	if deleted == 0 {
-		logger.V(1).Info("Router rule not found during deletion, assuming already cleaned up",
-			"port", externalPorts,
-			"protocol", rule.Spec.Protocol,
-			"routerRuleID", rule.Status.RouterRuleID)
-	}
-
 	return nil
+}
+
+// deleteRouterRuleByID deletes every router rule owned by this PortForwardRule.
+//
+// Ownership is the "{namespace}/{name}:<port-spec>[/protocol]" name prefix.
+// A rule may have been applied as one multi-port rule, expanded into one rule
+// per port, split across protocols, or applied under an earlier spec; sweeping
+// by ownership alone covers all shapes with a single router read.
+func (r *PortForwardRuleReconciler) deleteRouterRuleByID(ctx context.Context, rule *v1alpha1.PortForwardRule) error {
+	return r.RouterMutations.Do(ctx, func() error {
+		logger := ctrllog.FromContext(ctx)
+
+		rules, err := r.Router.ListAllPortForwards(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to list router rules for deletion: %w", err)
+		}
+
+		var deleteIDs []string
+		for _, pf := range rules {
+			if pf == nil || !ownsRouterRule(rule, pf.Name) {
+				continue
+			}
+
+			logger.V(1).Info("Deleting router rule by ID",
+				"routerRuleID", pf.ID,
+				"port", pf.DstPort,
+				"protocol", pf.Proto,
+				"name", pf.Name)
+			deleteIDs = append(deleteIDs, pf.ID)
+		}
+		for _, id := range deleteIDs {
+			if err := r.Router.DeletePortForwardByID(ctx, id); err != nil {
+				return err
+			}
+		}
+		deleted := len(deleteIDs)
+
+		if deleted == 0 {
+			logger.V(1).Info("Router rule not found during deletion, assuming already cleaned up",
+				"routerRuleID", rule.Status.RouterRuleID)
+		}
+
+		return nil
+	})
 }
 
 // handleRuleDeletion handles the deletion of a PortForwardRule
@@ -718,15 +871,14 @@ func (r *PortForwardRuleReconciler) handleRuleDeletion(ctx context.Context, name
 	err := r.Get(ctx, namespacedName, rule)
 
 	if err == nil {
-		// Rule still exists - handle router deletion and finalizer removal
-		if rule.Status.RouterRuleID != "" {
-			if delErr := r.deleteRouterRuleByID(ctx, rule); delErr != nil {
-				logger.Error(delErr, "Failed to delete router rule", "routerRuleID", rule.Status.RouterRuleID)
-				// CRITICAL: Don't remove finalizer if router deletion failed
-				return ctrl.Result{}, fmt.Errorf("router rule deletion failed: %w", delErr)
-			}
-			logger.Info("Successfully deleted router rule during rule deletion", "routerRuleID", rule.Status.RouterRuleID)
+		// Rule still exists - remove every router rule it owns before allowing
+		// Kubernetes to delete it, regardless of what status recorded.
+		if delErr := r.deleteRouterRuleByID(ctx, rule); delErr != nil {
+			logger.Error(delErr, "Failed to delete router rule", "routerRuleID", rule.Status.RouterRuleID)
+			// CRITICAL: Don't remove finalizer if router deletion failed
+			return ctrl.Result{}, fmt.Errorf("router rule deletion failed: %w", delErr)
 		}
+		logger.Info("Successfully deleted router rules during rule deletion", "routerRuleID", rule.Status.RouterRuleID)
 
 		// Remove finalizer only after router rule is successfully deleted
 		controllerutil.RemoveFinalizer(rule, config.FinalizerLabel)
@@ -749,9 +901,12 @@ func (r *PortForwardRuleReconciler) handleRuleDeletion(ctx context.Context, name
 
 // SetupWithManager sets up the controller with the Manager
 func (r *PortForwardRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := r.RouterMutations.validate(); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1alpha1.PortForwardRule{}).
-		Owns(&corev1.Service{}). // Watch services that are referenced by rules
+		For(&v1alpha1.PortForwardRule{}, builder.WithPredicates(PortForwardRuleChangePredicate{})).
+		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.rulesForService)).
 		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.rulesForGateway)).
 		Complete(r)
 }
@@ -762,4 +917,12 @@ func (r *PortForwardRuleReconciler) rulesForGateway(ctx context.Context, obj cli
 		return nil
 	}
 	return matchingGatewayRequests(ctx, r.Client, &v1alpha1.PortForwardRuleList{}, gateway)
+}
+
+func (r *PortForwardRuleReconciler) rulesForService(ctx context.Context, obj client.Object) []reconcile.Request {
+	svc, ok := obj.(*corev1.Service)
+	if !ok {
+		return nil
+	}
+	return matchingServiceRequests(ctx, r.Client, &v1alpha1.PortForwardRuleList{}, svc)
 }

@@ -183,19 +183,23 @@ func TestStandardPortForwardBlockedByNATPolicy(t *testing.T) {
 	}
 
 	rule := &v1alpha1.PortForwardRule{}
-	reconciler := &PortForwardRuleReconciler{Router: router, Recorder: record.NewFakeRecorder(1)}
+	reconciler := &PortForwardRuleReconciler{Router: router, Recorder: record.NewFakeRecorder(1), RouterMutations: NewRouterMutationLock()}
 	routerRule := routers.PortConfig{
 		DstPort: ports.MustParse("8080"), Protocol: "tcp",
 		DstIP: "192.168.2.10", FwdPort: ports.MustParse("8080"),
 	}
-	if err := reconciler.applyRouterRule(context.Background(), rule, routerRule.DstPort, routerRule); !errors.Is(err, ErrPortForwardOverlaps) {
-		t.Fatalf("applyRouterRule should reject NAT overlap, got %v", err)
+	ctx := context.Background()
+	err := reconciler.RouterMutations.Do(ctx, func() error {
+		return reconciler.applyRouterRuleLocked(ctx, rule, routerRule.DstPort, routerRule)
+	})
+	if !errors.Is(err, ErrPortForwardOverlaps) {
+		t.Fatalf("applyRouterRuleLocked should reject NAT overlap, got %v", err)
 	}
 	if len(router.PortForwards) != 0 {
 		t.Fatalf("standard port forward was created despite NAT overlap: %+v", router.PortForwards)
 	}
 
-	pfReconciler := &PortForwardReconciler{Router: router, Config: &config.Config{}}
+	pfReconciler := &PortForwardReconciler{Router: router, Config: &config.Config{}, RouterMutations: NewRouterMutationLock()}
 	result, err := pfReconciler.executeOperations(context.Background(), []PortOperation{{
 		Type: OpCreate, Config: routerRule,
 	}})

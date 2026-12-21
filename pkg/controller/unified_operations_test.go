@@ -1,12 +1,16 @@
 package controller
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"unifi-port-forward/pkg/config"
 	"unifi-port-forward/pkg/helpers"
 	"unifi-port-forward/pkg/ports"
 	"unifi-port-forward/pkg/routers"
+	"unifi-port-forward/testutils"
 
 	"github.com/filipowm/go-unifi/unifi"
 	corev1 "k8s.io/api/core/v1"
@@ -603,5 +607,124 @@ func TestPortConflicts_InternalPortOnly(t *testing.T) {
 	// Should detect NO conflicts (external ports differ)
 	if len(operations) != 0 {
 		t.Errorf("Expected 0 conflict operations when only internal port matches, got %d", len(operations))
+	}
+}
+
+type selectiveFailureRouter struct {
+	*testutils.MockRouter
+	failAddPort string
+	failRemove  bool
+}
+
+func (r *selectiveFailureRouter) AddPort(ctx context.Context, cfg routers.PortConfig) error {
+	if cfg.DstPort.String() == r.failAddPort {
+		return errors.New("simulated selective add failure")
+	}
+	return r.MockRouter.AddPort(ctx, cfg)
+}
+
+func (r *selectiveFailureRouter) RemovePort(ctx context.Context, cfg routers.PortConfig) error {
+	if r.failRemove {
+		return errors.New("simulated rollback remove failure")
+	}
+	return r.MockRouter.RemovePort(ctx, cfg)
+}
+
+func TestExecuteOperationsReportsRollbackFailure(t *testing.T) {
+	helpers.ClearPortConflictTracking()
+
+	router := &selectiveFailureRouter{
+		MockRouter:  testutils.NewMockRouter(),
+		failAddPort: "18081",
+		failRemove:  true,
+	}
+	reconciler := &PortForwardReconciler{
+		Router:          router,
+		Config:          &config.Config{Debug: false},
+		RouterMutations: NewRouterMutationLock(),
+	}
+	operations := []PortOperation{
+		{
+			Type: OpCreate,
+			Config: routers.PortConfig{
+				Name: "default/service:one", DstPort: ports.MustParse("18080"),
+				FwdPort: ports.MustParse("80"), DstIP: "192.168.1.100", Protocol: "tcp",
+			},
+		},
+		{
+			Type: OpCreate,
+			Config: routers.PortConfig{
+				Name: "default/service:two", DstPort: ports.MustParse("18081"),
+				FwdPort: ports.MustParse("81"), DstIP: "192.168.1.100", Protocol: "tcp",
+			},
+		},
+	}
+
+	result, err := reconciler.executeOperations(context.Background(), operations)
+	if err == nil {
+		t.Fatal("expected operation failure")
+	}
+	if !strings.Contains(err.Error(), "rollback also failed") {
+		t.Fatalf("rollback failure was not surfaced: %v", err)
+	}
+	if len(result.Created) != 1 {
+		t.Fatalf("expected first operation in result, got %+v", result)
+	}
+}
+
+func TestSourceMismatchIsSafeUpdate(t *testing.T) {
+	existing := &unifi.PortForward{
+		Name:               "default/web:http",
+		DstPort:            "8080",
+		FwdPort:            "80",
+		Fwd:                "192.168.1.100",
+		Proto:              "tcp",
+		Enabled:            true,
+		Src:                "192.168.1.50",
+		SrcLimitingEnabled: true,
+		SrcLimitingType:    "ip",
+	}
+	desired := routers.PortConfig{
+		Name:     "default/web:http",
+		DstPort:  ports.FromPort(8080),
+		FwdPort:  ports.FromPort(80),
+		DstIP:    "192.168.1.100",
+		Protocol: "tcp",
+		Enabled:  true,
+		SrcIP:    "any",
+	}
+	mismatch := determineMismatchType(existing, desired, &ChangeContext{})
+	if mismatch != "source" || !isSafeUpdate(mismatch) {
+		t.Fatalf("mismatch = %q (safe=%v), want safe source update", mismatch, isSafeUpdate(mismatch))
+	}
+	if got := configFromRule(existing).SrcIP; got != "192.168.1.50" {
+		t.Fatalf("configFromRule SrcIP = %q, want 192.168.1.50", got)
+	}
+}
+
+func TestPortConfigsMatchDetectsSourceDrift(t *testing.T) {
+	reconciler := &PortForwardReconciler{}
+	current := []*unifi.PortForward{{
+		Name:               "default/web:http",
+		DstPort:            "8080",
+		FwdPort:            "80",
+		Fwd:                "192.168.1.100",
+		Proto:              "tcp",
+		Enabled:            true,
+		Src:                "192.168.1.50",
+		SrcLimitingEnabled: true,
+		SrcLimitingType:    "ip",
+	}}
+	desired := []routers.PortConfig{{
+		Name:     "default/web:http",
+		DstPort:  ports.FromPort(8080),
+		FwdPort:  ports.FromPort(80),
+		DstIP:    "192.168.1.100",
+		Protocol: "tcp",
+		Enabled:  true,
+		SrcIP:    "any",
+	}}
+	if reconciler.portConfigsMatch(context.Background(), current, desired, "192.168.1.100") {
+		t.Fatal("portConfigsMatch should detect source restriction drift")
 	}
 }

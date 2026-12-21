@@ -43,6 +43,10 @@ func TestResolveServiceTargetBothProtocols(t *testing.T) {
 	if err != nil || port != 30053 || proto != "tcp" {
 		t.Fatalf("explicit tcp: got %d/%s err=%v", port, proto, err)
 	}
+	port, proto, err = resolveServiceTarget(nodePort, "53", "udp")
+	if err != nil || port != 30054 || proto != "udp" {
+		t.Fatalf("explicit udp: got %d/%s err=%v", port, proto, err)
+	}
 }
 
 func TestResolveServiceTargetNamedPortInfersProtocol(t *testing.T) {

@@ -1,15 +1,16 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 
 	"unifi-port-forward/pkg/config"
 	"unifi-port-forward/pkg/destination"
-	"unifi-port-forward/pkg/routers"
 
 	"github.com/filipowm/go-unifi/unifi"
 	corev1 "k8s.io/api/core/v1"
+	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // ChangeContext captures what changed and how
@@ -27,27 +28,9 @@ type ChangeContext struct {
 
 	DeletionChanged bool `json:"deletion_changed"`
 
-	IsInitialSync    bool     `json:"is_initial_sync,omitempty"`
-	ServiceKey       string   `json:"service_key"`
-	ServiceNamespace string   `json:"-"`                            // Not serialized, derived from ServiceKey
-	ServiceName      string   `json:"-"`                            // Not serialized, derived from ServiceKey
-	PortForwardRules []string `json:"port_forward_rules,omitempty"` // Final rules created for this service
-}
-
-// ChangeContextSerializable is what gets stored in annotations (without redundant fields)
-type ChangeContextSerializable struct {
-	IPChanged         bool               `json:"ip_changed"`
-	OldIP             string             `json:"old_ip,omitempty"`
-	NewIP             string             `json:"new_ip,omitempty"`
-	AnnotationChanged bool               `json:"annotation_changed"`
-	OldAnnotation     string             `json:"old_annotation,omitempty"`
-	NewAnnotation     string             `json:"new_annotation,omitempty"`
-	SpecChanged       bool               `json:"spec_changed"`
-	DeletionChanged   bool               `json:"deletion_changed"`
-	IsInitialSync     bool               `json:"is_initial_sync,omitempty"`
-	PortChanges       []PortChangeDetail `json:"port_changes,omitempty"`
-	ServiceKey        string             `json:"service_key"`
-	PortForwardRules  []string           `json:"port_forward_rules,omitempty"` // Final rules created for this service
+	ServiceKey       string `json:"service_key"`
+	ServiceNamespace string `json:"-"` // Not serialized, derived from ServiceKey
+	ServiceName      string `json:"-"` // Not serialized, derived from ServiceKey
 }
 
 // PortChangeDetail describes specific port changes
@@ -60,12 +43,6 @@ type PortChangeDetail struct {
 
 // HasRelevantChanges returns true if any relevant changes occurred
 func (c *ChangeContext) HasRelevantChanges() bool {
-	// Don't consider changes during initial sync
-	if c.IsInitialSync {
-		fmt.Println("triggered", c.IsInitialSync)
-		return false
-	}
-
 	return c.IPChanged || c.AnnotationChanged || c.SpecChanged || c.DeletionChanged
 }
 
@@ -182,93 +159,6 @@ func portKeyByName(port corev1.ServicePort) string {
 	return fmt.Sprintf("%s-%s", port.Name, port.Protocol)
 }
 
-// serializeChangeContext converts ChangeContext to multi-line formatted JSON string for annotation storage
-// func serializeChangeContext(context *ChangeContext) (string, error) {
-// 	// Create serializable version (without redundant fields)
-// 	serializable := &ChangeContextSerializable{
-// 		IPChanged:         context.IPChanged,
-// 		OldIP:             context.OldIP,
-// 		NewIP:             context.NewIP,
-// 		AnnotationChanged: context.AnnotationChanged,
-// 		OldAnnotation:     context.OldAnnotation,
-// 		NewAnnotation:     context.NewAnnotation,
-// 		SpecChanged:       context.SpecChanged,
-// 		DeletionChanged:   context.DeletionChanged,
-// 		PortChanges:       context.PortChanges,
-// 		ServiceKey:        context.ServiceKey,
-// 		PortForwardRules:  context.PortForwardRules,
-// 	}
-
-// 	// Marshal to JSON with proper formatting for block scalar
-// 	jsonBytes, err := json.MarshalIndent(serializable, "", "  ")
-// 	if err != nil {
-// 		return "", fmt.Errorf("failed to marshal change context: %w", err)
-// 	}
-
-// 	return string(jsonBytes), nil
-// }
-
-// collectRulesForService extracts rule names from port configurations
-func collectRulesForService(configs []routers.PortConfig) []string {
-	var rules []string
-	for _, config := range configs {
-		rules = append(rules, config.Name) // Already in "namespace/service:port" format
-	}
-	return rules
-}
-
-// SerializeChangeContextForTest is a test helper function to expose serialization
-// func SerializeChangeContextForTest(context *ChangeContext) (string, error) {
-// 	return serializeChangeContext(context)
-// }
-
-// ExtractChangeContextForTest is a test helper function to expose extraction with fallback
-// func ExtractChangeContextForTest(contextJSON, fallbackNamespace, fallbackName string) (*ChangeContext, error) {
-// 	if contextJSON == "" {
-// 		return &ChangeContext{
-// 			ServiceKey:       fmt.Sprintf("%s/%s", fallbackNamespace, fallbackName),
-// 			ServiceNamespace: fallbackNamespace,
-// 			ServiceName:      fallbackName,
-// 		}, nil
-// 	}
-
-// 	// Try to unmarshal as new format first (without redundant fields)
-// 	var serializable ChangeContextSerializable
-// 	if err := json.Unmarshal([]byte(contextJSON), &serializable); err == nil {
-// 		// Successfully parsed new format, convert to full ChangeContext
-// 		namespace, name := parseServiceKey(serializable.ServiceKey)
-// 		return &ChangeContext{
-// 			IPChanged:         serializable.IPChanged,
-// 			OldIP:             serializable.OldIP,
-// 			NewIP:             serializable.NewIP,
-// 			AnnotationChanged: serializable.AnnotationChanged,
-// 			OldAnnotation:     serializable.OldAnnotation,
-// 			NewAnnotation:     serializable.NewAnnotation,
-// 			SpecChanged:       serializable.SpecChanged,
-// 			DeletionChanged:   serializable.DeletionChanged,
-// 			PortChanges:       serializable.PortChanges,
-// 			ServiceKey:        serializable.ServiceKey,
-// 			ServiceNamespace:  namespace,
-// 			ServiceName:       name,
-// 		}, nil
-// 	}
-
-// 	// Fallback: try to unmarshal as old format (with redundant fields)
-// 	var context ChangeContext
-// 	if err := json.Unmarshal([]byte(contextJSON), &context); err != nil {
-// 		return nil, fmt.Errorf("failed to deserialize change context: %w", err)
-// 	}
-
-// 	// Ensure ServiceNamespace and ServiceName are populated
-// 	if context.ServiceNamespace == "" || context.ServiceName == "" {
-// 		namespace, name := parseServiceKey(context.ServiceKey)
-// 		context.ServiceNamespace = namespace
-// 		context.ServiceName = name
-// 	}
-
-// 	return &context, nil
-// }
-
 // compareIPsWithRouterState compares desired IP against actual router state to detect real IP changes
 // This prevents false positives when service status is empty or inconsistent
 func compareIPsWithRouterState(desiredIP string, currentRules []*unifi.PortForward) (ipChanged bool, oldIP, newIP string) {
@@ -296,7 +186,7 @@ func compareIPsWithRouterState(desiredIP string, currentRules []*unifi.PortForwa
 
 // logServiceVsRouterStateDifferences logs when service status differs from router state
 // This helps debug issues where service LoadBalancer IP is empty/inconsistent but router has correct IP
-func logServiceVsRouterStateDifferences(serviceIP string, currentRules []*unifi.PortForward, serviceName, serviceNamespace string) {
+func logServiceVsRouterStateDifferences(ctx context.Context, serviceIP string, currentRules []*unifi.PortForward, serviceName, serviceNamespace string) {
 	if len(currentRules) == 0 {
 		return // No rules to compare against
 	}
@@ -306,8 +196,9 @@ func logServiceVsRouterStateDifferences(serviceIP string, currentRules []*unifi.
 
 	// Check for differences between service status and router state
 	if serviceIP != routerIP {
-		// This indicates a potential issue where service status is not synced with router state
-		fmt.Printf("SERVICE_vs_ROUTER_IP_MISMATCH: service=%s/%s, service_ip=%s, router_ip=%s\n",
-			serviceNamespace, serviceName, serviceIP, routerIP)
+		ctrllog.FromContext(ctx).Info("Service IP differs from router state",
+			"service", fmt.Sprintf("%s/%s", serviceNamespace, serviceName),
+			"service_ip", serviceIP,
+			"router_ip", routerIP)
 	}
 }

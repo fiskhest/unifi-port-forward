@@ -324,3 +324,16 @@ func TestIsSupportedType(t *testing.T) {
 		}
 	}
 }
+
+func TestForServiceAnnotationRejectsIPv6(t *testing.T) {
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web", Namespace: "default",
+			Annotations: map[string]string{IPAnnotation: "2001:db8::1"},
+		},
+		Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer},
+	}
+	if _, err := (&Resolver{}).ForService(context.Background(), service); err == nil {
+		t.Fatal("expected IPv6 dst-ip annotation to be rejected")
+	}
+}

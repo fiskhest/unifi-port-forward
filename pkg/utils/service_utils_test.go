@@ -1,9 +1,14 @@
 package utils
 
 import (
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"unifi-port-forward/pkg/ports"
+	"unifi-port-forward/pkg/routers"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -71,6 +76,7 @@ func TestParsePortMappingAnnotation(t *testing.T) {
 		{name: "port out of range", annotation: "70000:http", wantErr: true},
 		{name: "inverted range", annotation: "8100-8000:http", wantErr: true},
 		{name: "too many colons", annotation: "80:http:extra", wantErr: true},
+		{name: "only separators", annotation: " , ", wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -103,48 +109,54 @@ func TestParsePortMappingAnnotation(t *testing.T) {
 	}
 }
 
-func TestGetPortConfigsPortSpecs(t *testing.T) {
+func buildAndReservePortConfigs(service *v1.Service, destIP, annotationKey string) ([]routers.PortConfig, error) {
+	configs, err := BuildPortConfigs(service, destIP, annotationKey)
+	if err != nil {
+		return nil, err
+	}
+	serviceKey := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	if err := ReservePorts(configs, serviceKey); err != nil {
+		return nil, err
+	}
+	return configs, nil
+}
+
+func TestBuildPortConfigsPortSpecs(t *testing.T) {
 	tests := []struct {
 		name        string
 		annotation  string
 		servicePort v1.ServicePort
-		wantDst     string
-		wantFwd     string
+		want        []string // "dst/fwd" per config, in order
 	}{
 		{
 			name:        "single external port forwards to the service port",
 			annotation:  "8888:http",
 			servicePort: tcpPort("http", 1234),
-			wantDst:     "8888",
-			wantFwd:     "1234",
+			want:        []string{"8888/1234"},
 		},
 		{
 			name:        "bare name uses the service port on both ends",
 			annotation:  "http",
 			servicePort: tcpPort("http", 3000),
-			wantDst:     "3000",
-			wantFwd:     "3000",
+			want:        []string{"3000/3000"},
 		},
 		{
-			name:        "range forwards to a same-sized range at the service port",
-			annotation:  "8000-8100:game",
+			name:        "range forwards to one rule per destination port",
+			annotation:  "8000-8002:game",
 			servicePort: tcpPort("game", 8000),
-			wantDst:     "8000-8100",
-			wantFwd:     "8000-8100",
+			want:        []string{"8000/8000", "8001/8001", "8002/8002"},
 		},
 		{
 			name:        "range is offset onto a different service port",
-			annotation:  "9000-9002:game",
+			annotation:  "9000-9001:game",
 			servicePort: tcpPort("game", 30000),
-			wantDst:     "9000-9002",
-			wantFwd:     "30000-30002",
+			want:        []string{"9000/30000", "9001/30001"},
 		},
 		{
 			name:        "list collapses onto the single service port",
 			annotation:  "80:https,443:https",
 			servicePort: tcpPort("https", 8443),
-			wantDst:     "80,443",
-			wantFwd:     "8443",
+			want:        []string{"80,443/8443"},
 		},
 	}
 
@@ -153,19 +165,25 @@ func TestGetPortConfigsPortSpecs(t *testing.T) {
 			ClearPortConflictTracking()
 
 			service := serviceWithPorts(tt.annotation, tt.servicePort)
-			configs, err := GetPortConfigs(service, "192.168.1.50", testAnnotation)
+			configs, err := buildAndReservePortConfigs(service, "192.168.1.50", testAnnotation)
 			if err != nil {
-				t.Fatalf("GetPortConfigs returned error: %v", err)
+				t.Fatalf("buildAndReservePortConfigs returned error: %v", err)
 			}
-			if len(configs) != 1 {
-				t.Fatalf("got %d configs, want 1: %+v", len(configs), configs)
+			if len(configs) != len(tt.want) {
+				t.Fatalf("got %d configs, want %d: %+v", len(configs), len(tt.want), configs)
 			}
 
-			if got := configs[0].DstPort.String(); got != tt.wantDst {
-				t.Errorf("DstPort = %q, want %q", got, tt.wantDst)
-			}
-			if got := configs[0].FwdPort.String(); got != tt.wantFwd {
-				t.Errorf("FwdPort = %q, want %q", got, tt.wantFwd)
+			for i, want := range tt.want {
+				if got := configs[i].DstPort.String() + "/" + configs[i].FwdPort.String(); got != want {
+					t.Errorf("config %d ports = %q, want %q", i, got, want)
+				}
+				wantName := "default/test-service:" + tt.servicePort.Name
+				if len(tt.want) > 1 {
+					wantName += ":" + configs[i].DstPort.String()
+				}
+				if configs[i].Name != wantName {
+					t.Errorf("config %d name = %q, want %q", i, configs[i].Name, wantName)
+				}
 			}
 		})
 	}
@@ -177,7 +195,7 @@ func nodePortService(annotation string, servicePorts ...v1.ServicePort) *v1.Serv
 	return service
 }
 
-func TestGetPortConfigsNodePortForwardsToNodePort(t *testing.T) {
+func TestBuildPortConfigsNodePortForwardsToNodePort(t *testing.T) {
 	tests := []struct {
 		name        string
 		annotation  string
@@ -222,9 +240,9 @@ func TestGetPortConfigsNodePortForwardsToNodePort(t *testing.T) {
 			ClearPortConflictTracking()
 
 			service := nodePortService(tt.annotation, tt.servicePort)
-			configs, err := GetPortConfigs(service, "192.168.1.21", testAnnotation)
+			configs, err := buildAndReservePortConfigs(service, "192.168.1.21", testAnnotation)
 			if err != nil {
-				t.Fatalf("GetPortConfigs returned error: %v", err)
+				t.Fatalf("buildAndReservePortConfigs returned error: %v", err)
 			}
 			if len(configs) != 1 {
 				t.Fatalf("got %d configs, want 1: %+v", len(configs), configs)
@@ -240,26 +258,26 @@ func TestGetPortConfigsNodePortForwardsToNodePort(t *testing.T) {
 	}
 }
 
-func TestGetPortConfigsNodePortWithoutAllocatedNodePort(t *testing.T) {
+func TestBuildPortConfigsNodePortWithoutAllocatedNodePort(t *testing.T) {
 	ClearPortConflictTracking()
 
 	service := nodePortService("8080:http", v1.ServicePort{Name: "http", Port: 80, Protocol: v1.ProtocolTCP})
-	if _, err := GetPortConfigs(service, "192.168.1.21", testAnnotation); err == nil {
+	if _, err := buildAndReservePortConfigs(service, "192.168.1.21", testAnnotation); err == nil {
 		t.Error("expected an error when the nodePort has not been allocated yet")
 	}
 }
 
-func TestGetPortConfigsRangeRunningPastMaxPort(t *testing.T) {
+func TestBuildPortConfigsRangeRunningPastMaxPort(t *testing.T) {
 	ClearPortConflictTracking()
 
 	// 10 external ports starting at service port 65530 would need port 65539.
 	service := serviceWithPorts("8000-8009:game", tcpPort("game", 65530))
-	if _, err := GetPortConfigs(service, "192.168.1.50", testAnnotation); err == nil {
+	if _, err := buildAndReservePortConfigs(service, "192.168.1.50", testAnnotation); err == nil {
 		t.Error("expected an error when the forward range runs past the maximum port")
 	}
 }
 
-func TestGetPortConfigsRejectsOverlappingExternalPorts(t *testing.T) {
+func TestBuildPortConfigsRejectsOverlappingExternalPorts(t *testing.T) {
 	ClearPortConflictTracking()
 
 	service := serviceWithPorts(
@@ -268,17 +286,17 @@ func TestGetPortConfigsRejectsOverlappingExternalPorts(t *testing.T) {
 		tcpPort("admin", 9000),
 	)
 
-	if _, err := GetPortConfigs(service, "192.168.1.50", testAnnotation); err == nil {
+	if _, err := buildAndReservePortConfigs(service, "192.168.1.50", testAnnotation); err == nil {
 		t.Error("expected an error when two mappings claim overlapping external ports")
 	}
 }
 
-func TestGetPortConfigsMarksEveryPortInRange(t *testing.T) {
+func TestReservePortsMarksEveryPortInRange(t *testing.T) {
 	ClearPortConflictTracking()
 
 	service := serviceWithPorts("8000-8100:game", tcpPort("game", 8000))
-	if _, err := GetPortConfigs(service, "192.168.1.50", testAnnotation); err != nil {
-		t.Fatalf("GetPortConfigs returned error: %v", err)
+	if _, err := buildAndReservePortConfigs(service, "192.168.1.50", testAnnotation); err != nil {
+		t.Fatalf("buildAndReservePortConfigs returned error: %v", err)
 	}
 
 	// A different service asking for a port inside the range must be rejected.
@@ -292,5 +310,161 @@ func TestGetPortConfigsMarksEveryPortInRange(t *testing.T) {
 	// The claiming service itself sees no conflict.
 	if err := CheckPortConflict(ports.FromPort(8050), "default/test-service"); err != nil {
 		t.Errorf("expected no conflict for the owning service, got: %v", err)
+	}
+}
+
+func TestReservePortsConcurrentClaim(t *testing.T) {
+	ClearPortConflictTracking()
+
+	configs := []routers.PortConfig{{DstPort: ports.MustParse("18080")}}
+	const contenders = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+
+	for i := range contenders {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if err := ReservePorts(configs, fmt.Sprintf("default/service-%d", i)); err == nil {
+				wins.Add(1)
+			}
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	if got := wins.Load(); got != 1 {
+		t.Fatalf("successful reservations = %d, want 1", got)
+	}
+}
+
+func TestReservePortsAtomicOnConflict(t *testing.T) {
+	ClearPortConflictTracking()
+
+	if err := ReservePorts([]routers.PortConfig{{DstPort: ports.MustParse("9000")}}, "default/other"); err != nil {
+		t.Fatalf("seed reservation failed: %v", err)
+	}
+
+	configs := []routers.PortConfig{
+		{DstPort: ports.MustParse("9001")},
+		{DstPort: ports.MustParse("9000")},
+	}
+	if err := ReservePorts(configs, "default/new"); err == nil {
+		t.Fatal("expected reservation to fail on conflicting port")
+	}
+
+	if err := CheckPortConflict(ports.MustParse("9001"), "default/other"); err != nil {
+		t.Fatalf("failed reservation leaked port 9001: %v", err)
+	}
+}
+
+func TestExternalPortClaims(t *testing.T) {
+	ClearPortConflictTracking()
+
+	service := serviceWithPorts("8000-8001:game,443:https",
+		v1.ServicePort{Name: "game", Port: 30000, Protocol: v1.ProtocolTCP},
+		v1.ServicePort{Name: "https", Port: 443, Protocol: v1.ProtocolUDP},
+	)
+	claims, err := ExternalPortClaims(service, testAnnotation)
+	if err != nil {
+		t.Fatalf("ExternalPortClaims returned error: %v", err)
+	}
+	if len(claims) != 2 {
+		t.Fatalf("got %d claims, want 2: %+v", len(claims), claims)
+	}
+	if claims[0].Ports.String() != "8000-8001" || claims[0].Protocol != "tcp" {
+		t.Errorf("claim 0 = %+v, want 8000-8001/tcp", claims[0])
+	}
+	if claims[1].Ports.String() != "443" || claims[1].Protocol != "udp" {
+		t.Errorf("claim 1 = %+v, want 443/udp", claims[1])
+	}
+
+	// A NodePort without an allocated nodePort still claims its external port.
+	service.Spec.Type = v1.ServiceTypeNodePort
+	claims, err = ExternalPortClaims(service, testAnnotation)
+	if err != nil || len(claims) != 2 {
+		t.Fatalf("NodePort claims = %+v, err = %v", claims, err)
+	}
+
+	if _, err := ExternalPortClaims(service, "missing"); err == nil {
+		t.Fatal("expected error for missing annotation")
+	}
+}
+
+func TestReservePortsTracksProtocolsIndependently(t *testing.T) {
+	ClearPortConflictTracking()
+
+	if err := ReservePorts([]routers.PortConfig{{DstPort: ports.MustParse("18080"), Protocol: "tcp"}}, "default/tcp-svc"); err != nil {
+		t.Fatalf("tcp reservation failed: %v", err)
+	}
+	if err := ReservePorts([]routers.PortConfig{{DstPort: ports.MustParse("18080"), Protocol: "udp"}}, "default/udp-svc"); err != nil {
+		t.Fatalf("udp reservation on same port should be allowed: %v", err)
+	}
+	if err := ReservePorts([]routers.PortConfig{{DstPort: ports.MustParse("18080"), Protocol: "tcp"}}, "default/other"); err == nil {
+		t.Fatal("expected tcp conflict on already claimed port")
+	}
+}
+
+func TestReplacePortClaimsPrunesStalePorts(t *testing.T) {
+	ClearPortConflictTracking()
+
+	if err := ReservePorts([]routers.PortConfig{
+		{DstPort: ports.MustParse("18100"), Protocol: "tcp"},
+	}, "default/svc"); err != nil {
+		t.Fatal(err)
+	}
+	if !HasReservedPorts("default/svc") {
+		t.Fatal("expected reserved ports")
+	}
+	if err := ReplacePortClaims([]routers.PortConfig{
+		{DstPort: ports.MustParse("18101"), Protocol: "tcp"},
+	}, "default/svc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPortConflict(ports.MustParse("18100"), "default/other"); err != nil {
+		t.Fatalf("stale claim was not pruned: %v", err)
+	}
+	if err := ReservePorts([]routers.PortConfig{{DstPort: ports.MustParse("18101"), Protocol: "tcp"}}, "default/other"); err == nil {
+		t.Fatal("replacement claim was not retained")
+	}
+}
+
+func TestReplacePortClaimsAtomicOnConflict(t *testing.T) {
+	ClearPortConflictTracking()
+
+	if err := ReservePorts([]routers.PortConfig{{DstPort: ports.MustParse("18200"), Protocol: "tcp"}}, "default/other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplacePortClaims([]routers.PortConfig{{DstPort: ports.MustParse("18200"), Protocol: "tcp"}}, "default/new"); err == nil {
+		t.Fatal("expected conflict")
+	}
+}
+
+func TestBuildPortConfigsErrorsAndGetLBIP(t *testing.T) {
+	ClearPortConflictTracking()
+	noAnnotation := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
+		Spec:       v1.ServiceSpec{Ports: []v1.ServicePort{tcpPort("http", 80)}},
+	}
+	if _, err := BuildPortConfigs(noAnnotation, "192.168.1.50", testAnnotation); err == nil || !strings.Contains(err.Error(), "no port annotation found") {
+		t.Fatalf("missing annotation error = %v", err)
+	}
+	invalid := serviceWithPorts("not-a-port:http", tcpPort("http", 80))
+	if _, err := BuildPortConfigs(invalid, "192.168.1.50", testAnnotation); err == nil || !strings.Contains(err.Error(), "invalid external port") {
+		t.Fatalf("invalid annotation error = %v", err)
+	}
+	missingPort := serviceWithPorts("8080:missing", tcpPort("http", 80))
+	if _, err := BuildPortConfigs(missingPort, "192.168.1.50", testAnnotation); err == nil || !strings.Contains(err.Error(), "non-existent port") {
+		t.Fatalf("missing port error = %v", err)
+	}
+	withIP := &v1.Service{Status: v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{Ingress: []v1.LoadBalancerIngress{{IP: "192.168.1.100"}}}}}
+	if got := GetLBIP(withIP); got != "192.168.1.100" {
+		t.Fatalf("GetLBIP = %q", got)
+	}
+	if got := GetLBIP(&v1.Service{}); got != "" {
+		t.Fatalf("GetLBIP empty = %q", got)
 	}
 }

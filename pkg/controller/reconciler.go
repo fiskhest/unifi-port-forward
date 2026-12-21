@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -36,11 +36,12 @@ const (
 // PortForwardReconciler reconciles Service resources
 type PortForwardReconciler struct {
 	client.Client
-	Scheme         *runtime.Scheme
-	Router         routers.Router
-	Config         *config.Config
-	EventPublisher *EventPublisher
-	Recorder       record.EventRecorder
+	Scheme          *runtime.Scheme
+	Router          routers.Router
+	Config          *config.Config
+	EventPublisher  *EventPublisher
+	Recorder        record.EventRecorder
+	RouterMutations *RouterMutationLock
 
 	PeriodicReconciler *PeriodicReconciler
 
@@ -57,10 +58,13 @@ type PortForwardReconciler struct {
 
 // Reconcile implements the reconciliation logic for Service resources
 func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	unlock := lockRouterMutations()
-	defer unlock()
 	logger := ctrllog.FromContext(ctx)
 	serviceKey := fmt.Sprintf("%s/%s", req.Namespace, req.Name)
+	unlockService, err := r.RouterMutations.lockService(ctx, serviceKey)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	defer unlockService()
 
 	if r.isRecentlyCleaned(serviceKey) {
 		logger.V(1).Info("Skipping duplicate reconcile",
@@ -77,13 +81,7 @@ func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 			// CRITICAL FIX: Attempt cleanup even when service is not found
 			// This handles the race condition where service is deleted before reconciliation runs
-			if r.shouldAttemptCleanupForMissingService(ctx, req.NamespacedName) {
-				logger.Info("attempting cleanup for missing service (race condition)")
-				return r.handleMissingServiceCleanup(ctx, req.NamespacedName)
-			}
-
-			logger.Info("No cleanup needed for missing service")
-			return ctrl.Result{}, nil
+			return r.handleMissingServiceCleanup(ctx, req.NamespacedName)
 		}
 		logger.Error(err, "failed to get service")
 		return ctrl.Result{}, err
@@ -107,63 +105,54 @@ func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	dest, destErr := resolveServiceDestination(ctx, r.Client, service)
+	lbIP := ""
+	shouldManage := false
 	if destErr != nil {
-		// An unsupported type is a permanent misconfiguration, so say so once and
-		// stop. Anything else - no LB IP yet, no Ready node - is transient and
+		// An unsupported type is a permanent misconfiguration: report it, then
+		// fall through so any existing finalizer and rules are cleaned up.
+		// Anything else - no LB IP yet, no Ready node - is transient and
 		// resolves on a later event or the periodic pass.
-		if destination.IsUnsupportedType(destErr) && hasPortForwardAnnotation(service) {
-			logger.Info("Service type cannot be port forwarded, skipping",
+		if !destination.IsUnsupportedType(destErr) {
+			logger.V(1).Info("No destination address for service yet, skipping",
+				"service_type", service.Spec.Type, "reason", destErr.Error())
+			return ctrl.Result{}, nil
+		}
+		if hasPortForwardAnnotation(service) {
+			logger.Info("Service type cannot be port forwarded, cleaning up",
 				"service_type", service.Spec.Type, "reason", destErr.Error())
 			if r.Recorder != nil {
 				r.Recorder.Event(service, corev1.EventTypeWarning, "UnsupportedServiceType", destErr.Error())
 			}
-		} else {
-			logger.V(1).Info("No destination address for service yet, skipping",
-				"service_type", service.Spec.Type, "reason", destErr.Error())
 		}
-		return ctrl.Result{}, nil
+	} else {
+		lbIP = dest.IP
+		shouldManage = r.shouldProcessService(ctx, service, lbIP)
 	}
-	lbIP := dest.IP
-
-	// Check if service needs port forwarding and add finalizer if needed
-	shouldManage := r.shouldProcessService(ctx, service, lbIP)
 
 	// Add finalizer if service needs management and doesn't have it
 	if shouldManage && !controllerutil.ContainsFinalizer(service, config.FinalizerLabel) {
 		logger.V(1).Info("Adding finalizer to managed service", "has_finalizer", false, "should_manage", shouldManage, "ip", lbIP)
 
-		// Manual retry on conflict to handle concurrent reconciles
-		maxRetries := 3
-		retryDelay := time.Millisecond * 10
-
-		for attempt := range maxRetries {
-			if attempt > 0 {
-				// Re-fetch service to get latest state
-				if err := r.Get(ctx, req.NamespacedName, service); err != nil {
-					logger.Error(err, "Failed to re-fetch service during retry")
-					return ctrl.Result{}, err
-				}
-
-				// Check if finalizer was added by another reconcile
-				if controllerutil.ContainsFinalizer(service, config.FinalizerLabel) {
-					logger.V(1).Info("Finalizer already added by another reconcile")
-					break
-				}
-
-				logger.V(1).Info("Retrying finalizer addition", "attempt", attempt+1)
-				time.Sleep(retryDelay * time.Duration(attempt))
+		serviceKey := req.NamespacedName
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			latest := &corev1.Service{}
+			if err := r.Get(ctx, serviceKey, latest); err != nil {
+				return err
 			}
-
-			controllerutil.AddFinalizer(service, config.FinalizerLabel)
-			if err := r.Update(ctx, service); err != nil {
-				if errors.IsConflict(err) && attempt < maxRetries-1 {
-					logger.V(1).Info("Conflict during finalizer addition, will retry", "attempt", attempt+1)
-					continue
-				}
-				logger.Error(err, "Failed to add finalizer")
-				return ctrl.Result{}, err
+			if controllerutil.ContainsFinalizer(latest, config.FinalizerLabel) {
+				*service = *latest
+				return nil
 			}
-			break // Success
+			controllerutil.AddFinalizer(latest, config.FinalizerLabel)
+			if err := r.Update(ctx, latest); err != nil {
+				return err
+			}
+			*service = *latest
+			return nil
+		})
+		if err != nil {
+			logger.Error(err, "Failed to add finalizer")
+			return ctrl.Result{}, err
 		}
 
 		// Re-fetch service to get latest state after finalizer addition
@@ -182,7 +171,7 @@ func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// Clean up port forward rules before removing finalizer
 		if err := r.finalizeService(ctx, service); err != nil {
 			logger.Error(err, "Failed to cleanup port forward rules during finalizer removal")
-			// Continue with finalizer removal even if cleanup fails
+			return ctrl.Result{}, err
 		}
 
 		controllerutil.RemoveFinalizer(service, config.FinalizerLabel)
@@ -199,56 +188,36 @@ func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	// Get current router state once per reconcile to ensure data consistency
-	allCurrentRules, err := r.Router.ListAllPortForwards(ctx)
+	desiredConfigs, err := helpers.BuildPortConfigs(service, lbIP, config.FilterAnnotation)
 	if err != nil {
-		logger.Error(err, "Failed to list current port forwards")
+		logger.Error(err, "Failed to calculate desired state for service")
 		return ctrl.Result{}, err
 	}
 
-	// Create change context for this reconciliation using fresh router state
-	changeContext := r.detectChanges(ctx, service, serviceKey, allCurrentRules)
-
-	// Filter rules for this specific service for logging
-	var currentRules []*unifi.PortForward
-	for _, rule := range allCurrentRules {
-		// Extract service key from rule name (format: "namespace/service-name:port-name")
-		parts := strings.SplitN(rule.Name, ":", 3)
-		if len(parts) >= 2 {
-			ruleServiceKey := parts[0] // parts[0] is "namespace/service-name"
-			if ruleServiceKey == serviceKey {
-				currentRules = append(currentRules, rule)
-			}
+	state, err := r.reconcileRouterState(ctx, service, serviceKey, lbIP, desiredConfigs)
+	if err != nil {
+		if state.result != nil && len(state.result.Failed) > 0 {
+			logger.Error(err, "Failed to execute operations",
+				"failed_count", len(state.result.Failed))
+			r.publishFailedOperationEvents(ctx, service, state.result)
+		} else {
+			logger.Error(err, "Failed to reconcile service")
 		}
+		return ctrl.Result{}, err
 	}
 
-	// Log service vs router state differences for debugging (using filtered service-specific rules)
-	logServiceVsRouterStateDifferences(lbIP, currentRules, service.Name, service.Namespace)
+	if state.result != nil {
+		logger.V(1).Info("Successfully processed service changes",
+			"created_count", len(state.result.Created),
+			"updated_count", len(state.result.Updated),
+			"deleted_count", len(state.result.Deleted))
 
-	// Skip change processing during initial sync
-	if changeContext.IsInitialSync {
-		logger.Info("Skipping change processing during initial state synchronization")
-		// changeContext.IsInitialSync = false
-		return ctrl.Result{}, nil
-	}
-
-	if changeContext.HasRelevantChanges() {
-		logger.V(1).Info("Processing service changes",
-			"has_relevant", changeContext.HasRelevantChanges(),
-			"ip_changed", changeContext.IPChanged,
-			"annotation_changed", changeContext.AnnotationChanged,
-			"spec_changed", changeContext.SpecChanged)
-
-		// Use unified change processing with shared currentRules
-		operations, result, err := r.processAllChanges(ctx, service, changeContext, currentRules)
-		if err != nil {
-			return result, err
-		}
+		r.publishSuccessfulOperationEvents(ctx, service, state.result)
 
 		// Publish ownership-taking events
 		if r.EventPublisher != nil {
-			for _, op := range operations {
-				if op.Reason == "port_conflict_take_ownership" {
+			for _, op := range state.operations {
+				if op.Reason == "ownership_takeover" {
 					oldRuleName := op.ExistingRule.Name
 					newRuleName := op.Config.Name
 					r.EventPublisher.PublishPortForwardTakenOwnershipEvent(ctx, service,
@@ -256,10 +225,115 @@ func (r *PortForwardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				}
 			}
 		}
+	} else {
+		logger.V(1).Info("No relevant changes detected")
 	}
 
-	logger.V(1).Info("No relevant changes detected")
 	return ctrl.Result{}, nil
+}
+
+type serviceRouterReconcileResult struct {
+	operations []PortOperation
+	result     *OperationResult
+}
+
+// reconcileRouterState runs the router read/check/write sequence for a
+// Service inside one router mutation transaction.
+func (r *PortForwardReconciler) reconcileRouterState(ctx context.Context, service *corev1.Service, serviceKey, lbIP string, desiredConfigs []routers.PortConfig) (serviceRouterReconcileResult, error) {
+	logger := ctrllog.FromContext(ctx)
+	var state serviceRouterReconcileResult
+
+	err := r.RouterMutations.Do(ctx, func() error {
+		// Get current router state once per reconcile to ensure data consistency
+		allCurrentRules, err := r.Router.ListAllPortForwards(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to list current port forwards: %w", err)
+		}
+
+		if err := checkForeignManagedRuleConflicts(allCurrentRules, desiredConfigs, func(rule *unifi.PortForward) bool {
+			return ruleBelongsToService(rule.Name, service)
+		}); err != nil {
+			return err
+		}
+		if err := helpers.ReservePorts(desiredConfigs, serviceKey); err != nil {
+			return err
+		}
+
+		currentRules := filterRulesForService(allCurrentRules, service)
+		logger.V(1).Info("Filtered router rules for service",
+			"service", serviceKey,
+			"matched_rules", len(currentRules),
+			"total_rules", len(allCurrentRules))
+		logServiceVsRouterStateDifferences(ctx, lbIP, currentRules, service.Name, service.Namespace)
+
+		// Create change context for this reconciliation using fresh router state
+		changeContext := r.detectChanges(ctx, service, serviceKey, currentRules, lbIP, desiredConfigs)
+
+		if !changeContext.HasRelevantChanges() {
+			return helpers.ReplacePortClaims(desiredConfigs, serviceKey)
+		}
+
+		logger.V(1).Info("Processing service changes",
+			"has_relevant", changeContext.HasRelevantChanges(),
+			"ip_changed", changeContext.IPChanged,
+			"annotation_changed", changeContext.AnnotationChanged,
+			"spec_changed", changeContext.SpecChanged)
+
+		// Pass every router rule so manual/other-service conflicts are detected;
+		// calculateDelta filters for this service's own rules itself.
+		state.operations = r.calculateDelta(allCurrentRules, desiredConfigs, changeContext, service)
+		logger.V(1).Info("Calculated port operations", "total_operations", len(state.operations))
+
+		result, err := r.executeOperationsLocked(ctx, state.operations)
+		state.result = result
+		if err != nil {
+			return err
+		}
+		return helpers.ReplacePortClaims(desiredConfigs, serviceKey)
+	})
+
+	return state, err
+}
+
+func (r *PortForwardReconciler) publishFailedOperationEvents(ctx context.Context, service *corev1.Service, result *OperationResult) {
+	if r.EventPublisher == nil || result == nil {
+		return
+	}
+	for _, failedErr := range result.Failed {
+		r.EventPublisher.PublishPortForwardFailedEvent(ctx, service,
+			"", "", "", ports.Spec{}, "", "OperationFailed", failedErr)
+	}
+}
+
+func (r *PortForwardReconciler) publishSuccessfulOperationEvents(ctx context.Context, service *corev1.Service, result *OperationResult) {
+	if r.EventPublisher == nil || result == nil {
+		return
+	}
+	if len(result.Created)+len(result.Updated)+len(result.Deleted) == 0 {
+		return
+	}
+
+	lbIP := serviceDestinationIP(ctx, r.Client, service)
+	for _, created := range result.Created {
+		portName := helpers.GetPortNameByNumber(service, created.FwdPort.Low())
+		r.EventPublisher.PublishPortForwardCreatedEvent(ctx, service,
+			portName, fmt.Sprintf("%s:%s", created.DstPort, created.FwdPort),
+			lbIP, created.DstIP, created.FwdPort, created.DstPort, created.Protocol, "RulesCreatedSuccessfully")
+	}
+
+	for _, updated := range result.Updated {
+		r.EventPublisher.PublishPortForwardUpdatedEvent(ctx, service, updated.Name,
+			fmt.Sprintf("%s:%s", updated.DstPort, updated.FwdPort),
+			lbIP, updated.DstIP, updated.DstPort, updated.Protocol, "RulesUpdatedSuccessfully")
+	}
+
+	for _, deleted := range result.Deleted {
+		portName := helpers.GetPortNameByNumber(service, deleted.FwdPort.Low())
+		r.EventPublisher.PublishPortForwardDeletedEvent(ctx, service,
+			portName, fmt.Sprintf("%s:%s", deleted.DstPort, deleted.FwdPort),
+			deleted.DstPort, deleted.Protocol, "RulesDeletedSuccessfully",
+		)
+	}
 }
 
 // shouldProcessService checks if a service needs port forwarding processing
@@ -289,86 +363,6 @@ func (r *PortForwardReconciler) shouldProcessService(ctx context.Context, servic
 	// Service should be managed if it has annotations and IP, regardless of finalizer state
 	// Finalizer addition/removal is handled in the main reconcile logic
 	return true
-}
-
-// processAllChanges handles the unified processing of all service changes
-func (r *PortForwardReconciler) processAllChanges(ctx context.Context, service *corev1.Service, changeContext *ChangeContext, currentRules []*unifi.PortForward) ([]PortOperation, ctrl.Result, error) {
-	logger := ctrllog.FromContext(ctx)
-	// Step 1: Determine desired end state
-	desiredConfigs, err := r.calculateDesiredState(ctx, service)
-	if err != nil {
-		logger.Error(err, "calculating desired state while processing all changes")
-
-		return nil, ctrl.Result{}, err
-	}
-
-	// Step 2: Calculate delta using unified algorithm with provided currentRules
-	operations := r.calculateDelta(currentRules, desiredConfigs, changeContext, service)
-
-	logger.V(1).Info("Calculated port operations",
-		"total_operations", len(operations))
-
-	// Step 4: Execute operations atomically
-	result, err := r.executeOperations(ctx, operations)
-	if err != nil {
-		logger.Error(err, "Failed to execute operations",
-			"failed_count", len(result.Failed))
-
-		// Publish failure events
-		if r.EventPublisher != nil {
-			for _, failedErr := range result.Failed {
-				r.EventPublisher.PublishPortForwardFailedEvent(ctx, service,
-					"", "", "", ports.Spec{}, "", "OperationFailed", failedErr)
-			}
-		}
-
-		return operations, ctrl.Result{}, err
-	}
-
-	logger.V(1).Info("Successfully processed service changes",
-		"created_count", len(result.Created),
-		"updated_count", len(result.Updated),
-		"deleted_count", len(result.Deleted))
-
-	// After successful operations, collect final rules for change context
-	successfulCount := len(result.Created) + len(result.Updated)
-	if successfulCount > 0 {
-		// Convert desiredConfigs to string representation for PortForwardRules
-		var ruleNames []string
-		for _, config := range desiredConfigs {
-			ruleNames = append(ruleNames, fmt.Sprintf("%s:%s", config.DstPort, config.FwdPort))
-		}
-		changeContext.PortForwardRules = ruleNames
-	}
-
-	// Publish events for successful operations
-	if r.EventPublisher != nil && len(result.Created) > 0 {
-		for _, created := range result.Created {
-			lbIP := serviceDestinationIP(ctx, r.Client, service)
-			portName := helpers.GetPortNameByNumber(service, created.FwdPort.Low())
-			r.EventPublisher.PublishPortForwardCreatedEvent(ctx, service,
-				portName, fmt.Sprintf("%s:%s", created.DstPort, created.FwdPort),
-				lbIP, created.DstIP, created.FwdPort, created.DstPort, created.Protocol, "RulesCreatedSuccessfully")
-		}
-
-		// Publish update events
-		for _, updated := range result.Updated {
-			lbIP := serviceDestinationIP(ctx, r.Client, service)
-			r.EventPublisher.PublishPortForwardUpdatedEvent(ctx, service, updated.Name,
-				fmt.Sprintf("%s:%s", updated.DstPort, updated.FwdPort),
-				lbIP, updated.DstIP, updated.DstPort, updated.Protocol, "RulesUpdatedSuccessfully")
-		}
-
-		// Publish deletion events
-		for _, deleted := range result.Deleted {
-			portName := helpers.GetPortNameByNumber(service, deleted.FwdPort.Low())
-			r.EventPublisher.PublishPortForwardDeletedEvent(ctx, service,
-				portName, fmt.Sprintf("%s:%s", deleted.DstPort, deleted.FwdPort),
-				deleted.DstPort, deleted.Protocol, "RulesDeletedSuccessfully",
-			)
-		}
-	}
-	return operations, ctrl.Result{}, nil
 }
 
 // handleFinalizerCleanup performs cleanup when service is being deleted with finalizer
@@ -424,39 +418,22 @@ func (r *PortForwardReconciler) handleFinalizerCleanup(ctx context.Context, serv
 // finalizeService handles cleanup logic when a service with our finalizer is deleted
 func (r *PortForwardReconciler) finalizeService(ctx context.Context, service *corev1.Service) error {
 	logger := ctrllog.FromContext(ctx)
+	serviceKey := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	var deleted []routers.PortConfig
 
-	// Get current port forward rules with timeout protection
-	currentRules, err := r.Router.ListAllPortForwards(ctx)
+	err := r.RouterMutations.Do(ctx, func() error {
+		var err error
+		_, deleted, err = r.cleanupServiceRulesLocked(ctx, service, "ServiceCleanup")
+		return err
+	})
 	if err != nil {
-		logger.Error(err, "listing port forwards during cleanup")
-		return err // Return error to block finalizer removal
-	}
-
-	// Generate DELETE operations for rules belonging to this service
-	var operations []PortOperation
-	for _, rule := range currentRules {
-		if helpers.RuleBelongsToService(rule.Name, service.Namespace, service.Name) {
-			operations = append(operations, PortOperation{
-				Type:         OpDelete,
-				Config:       configFromRule(rule),
-				ExistingRule: rule,
-				Reason:       "service_deletion_finalizer",
-			})
-		}
-	}
-
-	// Execute cleanup operations with proper logging and rollback
-	result, err := r.executeCleanupOperations(ctx, operations, "ServiceCleanup")
-	if err != nil {
-		logger.Error(err, "cleanup operations failed",
-			"service", fmt.Sprintf("%s/%s", service.Namespace, service.Name),
-			"operations_planned", len(operations))
-		return err // Return error to block finalizer removal
+		logger.Error(err, "cleanup operations failed", "service", serviceKey)
+		return err
 	}
 
 	// Publish deletion events for successfully removed ports
 	if r.EventPublisher != nil {
-		for _, deletedConfig := range result.Deleted {
+		for _, deletedConfig := range deleted {
 			portName := helpers.GetPortNameByNumber(service, deletedConfig.FwdPort.Low())
 			r.EventPublisher.PublishPortForwardDeletedEvent(ctx, service,
 				portName, fmt.Sprintf("%s:%s", deletedConfig.DstPort, deletedConfig.FwdPort),
@@ -465,77 +442,84 @@ func (r *PortForwardReconciler) finalizeService(ctx context.Context, service *co
 	}
 
 	logger.V(1).Info("service cleanup completed successfully",
-		"service", fmt.Sprintf("%s/%s", service.Namespace, service.Name),
-		"rules_removed", len(result.Deleted))
+		"service", serviceKey,
+		"rules_removed", len(deleted))
 
 	return nil
 }
 
-// detectChanges determines what changes are needed using fresh router state
-func (r *PortForwardReconciler) detectChanges(ctx context.Context, service *corev1.Service, serviceKey string, allCurrentRules []*unifi.PortForward) *ChangeContext {
-	lbIP := serviceDestinationIP(ctx, r.Client, service)
+// cleanupServiceRulesLocked removes every router rule owned by the service and
+// releases its tracked ports. The caller must hold the router mutation
+// transaction.
+func (r *PortForwardReconciler) cleanupServiceRulesLocked(ctx context.Context, service *corev1.Service, reason string) (int, []routers.PortConfig, error) {
+	if service == nil {
+		return 0, nil, nil
+	}
+	serviceKey := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+	return r.cleanupServiceRulesWithMatcherLocked(ctx, serviceKey, func(rule *unifi.PortForward) bool {
+		return ruleBelongsToService(rule.Name, service)
+	}, reason)
+}
 
-	// Filter current rules for this specific service from fresh router data
-	var currentRules []*unifi.PortForward
-	expectedServiceKey := fmt.Sprintf("%s/%s", service.Namespace, service.Name)
+func (r *PortForwardReconciler) cleanupServiceRulesForMissing(ctx context.Context, namespace, name, reason string) (int, []routers.PortConfig, error) {
+	serviceKey := fmt.Sprintf("%s/%s", namespace, name)
+	return r.cleanupServiceRulesWithMatcherLocked(ctx, serviceKey, func(rule *unifi.PortForward) bool {
+		return ruleBelongsToServiceForMissing(rule.Name, serviceKey)
+	}, reason)
+}
 
-	ctrllog.FromContext(ctx).V(1).Info("Detecting changes for service",
-		"expected_service_key", expectedServiceKey,
-		"total_router_rules", len(allCurrentRules))
+func (r *PortForwardReconciler) cleanupServiceRulesWithMatcherLocked(ctx context.Context, serviceKey string, belongs func(*unifi.PortForward) bool, reason string) (int, []routers.PortConfig, error) {
+	currentRules, err := r.Router.ListAllPortForwards(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
 
-	for _, rule := range allCurrentRules {
-		// Extract service key from rule name (format: "namespace/service-name:port-name")
-		// Use same parsing logic as initial sync for consistency
-		parts := strings.SplitN(rule.Name, ":", 3)
-		if len(parts) >= 2 {
-			ruleServiceKey := parts[0] // parts[0] is "namespace/service-name"
-			ctrllog.FromContext(ctx).V(1).Info("Checking rule for service match",
-				"rule_name", rule.Name,
-				"rule_service_key", ruleServiceKey,
-				"expected_service_key", expectedServiceKey,
-				"matches", ruleServiceKey == expectedServiceKey)
-			if ruleServiceKey == expectedServiceKey {
-				currentRules = append(currentRules, rule)
-			}
+	var operations []PortOperation
+	for _, rule := range currentRules {
+		if belongs(rule) {
+			operations = append(operations, PortOperation{
+				Type:         OpDelete,
+				Config:       configFromRule(rule),
+				ExistingRule: rule,
+				Reason:       reason,
+			})
 		}
 	}
 
-	ctrllog.FromContext(ctx).V(1).Info("Service rule filtering completed",
-		"service", service.Name,
-		"namespace", service.Namespace,
-		"matched_rules", len(currentRules),
-		"total_rules", len(allCurrentRules))
+	result, err := r.executeCleanupOperations(ctx, operations, reason)
+	if err != nil {
+		return len(currentRules), nil, err
+	}
+	// Clear ports tracked for this Service whose router rules were already
+	// gone, so a stale entry cannot block reuse forever.
+	helpers.UnmarkPortsForService(serviceKey)
+	return len(currentRules), result.Deleted, nil
+}
 
+// filterRulesForService returns router rules whose names belong to service.
+func filterRulesForService(allCurrentRules []*unifi.PortForward, service *corev1.Service) []*unifi.PortForward {
+	var currentRules []*unifi.PortForward
+	for _, rule := range allCurrentRules {
+		if ruleBelongsToService(rule.Name, service) {
+			currentRules = append(currentRules, rule)
+		}
+	}
+	return currentRules
+}
+
+// detectChanges determines what changes are needed using fresh router state
+func (r *PortForwardReconciler) detectChanges(ctx context.Context, service *corev1.Service, serviceKey string, currentRules []*unifi.PortForward, lbIP string, desiredConfigs []routers.PortConfig) *ChangeContext {
 	changeContext := &ChangeContext{
 		ServiceKey:       serviceKey,
 		ServiceNamespace: service.Namespace,
 		ServiceName:      service.Name,
 	}
-
-	// Calculate desired state for optimization comparison
-	desiredConfigs, err := r.calculateDesiredState(ctx, service)
-	if err != nil {
-		// Log error but don't fail - fall back to IP-based detection
-		ctrllog.FromContext(ctx).Error(err, "Failed to calculate desired state for optimization")
-		return r.fallbackToIPChangeDetection(currentRules, lbIP, changeContext)
-	}
-
-	// Perform comprehensive comparison for optimization
 	if r.portConfigsMatch(ctx, currentRules, desiredConfigs, lbIP) {
-		// No changes detected - skip processing
-		changeContext.IsInitialSync = false
 		return changeContext
 	}
 
-	// Changes detected - set appropriate flags
-	// For new services (no current rules), this is a spec change
-	if len(currentRules) == 0 && len(desiredConfigs) > 0 {
-		changeContext.SpecChanged = true
-	} else {
-		// For existing services, check what changed
-		return r.analyzeDetailedChanges(currentRules, desiredConfigs, lbIP, changeContext)
-	}
-
+	r.fallbackToIPChangeDetection(currentRules, lbIP, changeContext)
+	changeContext.SpecChanged = true
 	return changeContext
 }
 
@@ -554,103 +538,38 @@ func (r *PortForwardReconciler) PerformInitialReconciliationSync(ctx context.Con
 	return nil
 }
 
-// shouldAttemptCleanupForMissingService determines if we should attempt cleanup for a missing service
-// Uses fresh router state instead of stale internal maps
-func (r *PortForwardReconciler) shouldAttemptCleanupForMissingService(ctx context.Context, namespacedName client.ObjectKey) bool {
-	serviceKey := namespacedName.String()
-	logger := ctrllog.FromContext(ctx).WithValues("service_key", serviceKey)
-
-	// Check if recently cleaned up (new logic)
-	if r.isRecentlyCleaned(serviceKey) {
-		logger.Info("DECISION: No cleanup needed - service recently cleaned up",
-			"cleanup_age_seconds", time.Since(r.recentCleanups[serviceKey]).Seconds())
-		return false
-	}
-
-	// Primary check: fresh router state query
-	currentRules, err := r.Router.ListAllPortForwards(ctx)
-	if err != nil {
-		logger.Error(err, "Failed to query router state for cleanup decision")
-		return false // Conservative approach on error
-	}
-
-	// Check if this service has rules on the router using fresh data
-	serviceRuleCount := 0
-	for _, rule := range currentRules {
-		if helpers.RuleBelongsToService(rule.Name, namespacedName.Namespace, namespacedName.Name) {
-			serviceRuleCount++
-		}
-	}
-
-	if serviceRuleCount > 0 {
-		logger.Info("Cleanup needed - service has rules on router",
-			"rule_count", serviceRuleCount)
-		return true
-	}
-
-	// Secondary check: port conflict tracking
-	usedPorts := helpers.GetUsedExternalPorts()
-	for port, svc := range usedPorts {
-		if svc == serviceKey {
-			logger.Info("DECISION: Cleanup needed - service has marked ports",
-				"port", port)
-			return true
-		}
-	}
-
-	logger.V(1).Info("No cleanup needed - no rules found on router")
-	return false
-}
-
 // handleMissingServiceCleanup handles cleanup when service object is already deleted from Kubernetes
 // This is critical race condition recovery path
 func (r *PortForwardReconciler) handleMissingServiceCleanup(ctx context.Context, namespacedName client.ObjectKey) (ctrl.Result, error) {
 	logger := ctrllog.FromContext(ctx)
+	serviceKey := fmt.Sprintf("%s/%s", namespacedName.Namespace, namespacedName.Name)
+	var (
+		totalRules      int
+		rulesRemoved    int
+		hadTrackedPorts bool
+	)
 
-	currentRules, err := r.Router.ListAllPortForwards(ctx)
+	err := r.RouterMutations.Do(ctx, func() error {
+		var deleted []routers.PortConfig
+		hadTrackedPorts = helpers.HasReservedPorts(serviceKey)
+		var cleanupErr error
+		totalRules, deleted, cleanupErr = r.cleanupServiceRulesForMissing(ctx, namespacedName.Namespace, namespacedName.Name, "MissingServiceCleanup")
+		rulesRemoved = len(deleted)
+		return cleanupErr
+	})
 	if err != nil {
-		logger.Error(err, "failed to list router rules for missing service cleanup")
 		return ctrl.Result{}, err
 	}
 
-	// Generate DELETE operations for rules belonging to this missing service
-	var operations []PortOperation
-	for _, rule := range currentRules {
-		if helpers.RuleBelongsToService(rule.Name, namespacedName.Namespace, namespacedName.Name) {
-			operations = append(operations, PortOperation{
-				Type:         OpDelete,
-				Config:       configFromRule(rule),
-				ExistingRule: rule,
-				Reason:       "missing_service_race_condition",
-			})
-		}
+	if rulesRemoved > 0 || hadTrackedPorts {
+		// Mark service as recently cleaned up if any rules or tracked ports were cleaned.
+		r.markServiceCleanup(serviceKey)
+
+		logger.Info("missing service cleanup completed successfully",
+			"service_key", serviceKey,
+			"total_rules", totalRules,
+			"rules_removed", rulesRemoved)
 	}
-
-	if len(operations) == 0 {
-		logger.Info("no cleanup needed for missing service",
-			"service_key", namespacedName.String(),
-			"total_rules", len(currentRules))
-		return ctrl.Result{}, nil
-	}
-
-	// Execute cleanup operations with proper logging and rollback
-	result, err := r.executeCleanupOperations(ctx, operations, "MissingServiceCleanup")
-	if err != nil {
-		logger.Error(err, "missing service cleanup operations failed",
-			"service_key", namespacedName.String(),
-			"operations_planned", len(operations))
-		// For missing services, return error without RequeueAfter
-		// since service is already deleted from Kubernetes
-		return ctrl.Result{}, err
-	}
-
-	// Mark service as recently cleaned up if any operations were performed
-	r.markServiceCleanup(namespacedName.String())
-
-	logger.Info("missing service cleanup completed successfully",
-		"service_key", namespacedName.String(),
-		"total_rules", len(currentRules),
-		"rules_removed", len(result.Deleted))
 
 	// Return success - service is already deleted, no need to requeue
 	return ctrl.Result{}, nil
@@ -660,6 +579,9 @@ func (r *PortForwardReconciler) handleMissingServiceCleanup(ctx context.Context,
 func (r *PortForwardReconciler) markServiceCleanup(serviceKey string) {
 	r.cleanupMutex.Lock()
 	defer r.cleanupMutex.Unlock()
+	if r.recentCleanups == nil {
+		r.recentCleanups = make(map[string]time.Time)
+	}
 	r.recentCleanups[serviceKey] = time.Now()
 
 	// Clean up old entries periodically
@@ -691,6 +613,9 @@ func (r *PortForwardReconciler) cleanupOldEntries() {
 func (r *PortForwardReconciler) recordCleanupRetry(serviceKey string) {
 	r.cleanupMutex.Lock()
 	defer r.cleanupMutex.Unlock()
+	if r.cleanupRetryCount == nil {
+		r.cleanupRetryCount = make(map[string]int)
+	}
 	r.cleanupRetryCount[serviceKey]++
 }
 
@@ -743,6 +668,9 @@ func (r *PortForwardReconciler) shouldGiveUpOnCleanup(serviceKey string) bool {
 
 // SetupWithManager sets up the controller with a manager
 func (r *PortForwardReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := r.RouterMutations.validate(); err != nil {
+		return err
+	}
 	r.Recorder = mgr.GetEventRecorderFor("unifi-port-forward")
 	r.EventPublisher = NewEventPublisher(r.Client, r.Recorder, r.Scheme)
 
@@ -792,8 +720,8 @@ func (r *PortForwardReconciler) portConfigsMatch(ctx context.Context, currentRul
 			return false // IP changed
 		}
 
-		if desired.Enabled != current.Enabled {
-			return false // Enabled status changed
+		if routerRuleMismatch(current, desired) != "" {
+			return false
 		}
 	}
 
@@ -808,26 +736,5 @@ func (r *PortForwardReconciler) fallbackToIPChangeDetection(currentRules []*unif
 		changeContext.OldIP = oldIP
 		changeContext.NewIP = newIP
 	}
-	return changeContext
-}
-
-// analyzeDetailedChanges performs detailed change analysis when optimization indicates changes needed
-func (r *PortForwardReconciler) analyzeDetailedChanges(currentRules []*unifi.PortForward, desiredConfigs []routers.PortConfig, lbIP string, changeContext *ChangeContext) *ChangeContext {
-	// Set IsInitialSync to false for processing
-	changeContext.IsInitialSync = false
-
-	changeContext = r.fallbackToIPChangeDetection(currentRules, lbIP, changeContext)
-
-	if len(currentRules) == 0 && len(desiredConfigs) > 0 {
-		// New service - this counts as a spec change (adding ports)
-		changeContext.SpecChanged = true
-	} else if len(currentRules) > 0 && len(desiredConfigs) == 0 {
-		// Service removed - this counts as a spec change (removing ports)
-		changeContext.SpecChanged = true
-	} else if len(currentRules) > 0 && len(desiredConfigs) > 0 {
-		// Complex change - mark as spec changed for now
-		changeContext.SpecChanged = true
-	}
-
 	return changeContext
 }

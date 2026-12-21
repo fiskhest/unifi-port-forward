@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 
 	corev1 "k8s.io/api/core/v1"
@@ -97,6 +98,10 @@ func (r *Resolver) ForService(ctx context.Context, service *corev1.Service) (Des
 	// An explicit annotation wins for every type - it is the escape hatch for
 	// VIPs, keepalived addresses and anything else we cannot infer.
 	if ip, ok := service.Annotations[IPAnnotation]; ok && ip != "" {
+		if parsed := net.ParseIP(ip); parsed == nil || parsed.To4() == nil {
+			return Destination{}, fmt.Errorf("service %s/%s annotation %s=%q is not a valid IPv4 address",
+				service.Namespace, service.Name, IPAnnotation, ip)
+		}
 		return Destination{IP: ip, Source: SourceAnnotation}, nil
 	}
 
